@@ -1,8 +1,8 @@
 import { dailyStatus, buildCycles, cycleLengthHistory, findCycleStarts, addDays, daysBetween } from "./algorithm.js";
-import { buildAlerts, cycleInsights, forecastAccuracy, pregnancyProgress, safetyAudit, toCsv } from "./insights.js";
+import { buildAlerts, cycleInsights, forecastAccuracy, periodForecast, pregnancyProgress, safetyAudit, toCsv } from "./insights.js";
+import { SYMPTOM_GROUPS, SYMPTOM_INDEX, symptomEmoji } from "./symptoms.js";
 import { enhanceInputs, initTouch, haptic, dismissSheet } from "./touch.js";
 
-const SYMPTOMS = ["Cramps", "Headache", "Bloating", "Mood swings", "Tender breasts", "Spotting", "Sick", "Alcohol", "Poor sleep"];
 const MODE_LABELS = { tracking: "Tracking", conceive: "Trying to conceive", birth_control: "Birth control", pregnant: "Pregnant" };
 const THEMES = [
   ["auto", "Auto", "linear-gradient(135deg,#0d0e11 50%,#f2f3f7 50%)"], ["dusk", "Dusk", "#1a1c21"], ["daylight", "Daylight", "#ffffff"],
@@ -51,6 +51,13 @@ const prettyDate = (iso, options) => new Date(`${iso}T12:00:00`).toLocaleDateStr
 const shortDate = (iso) => prettyDate(iso, { month: "short", day: "numeric" });
 const capitalize = (text) => text[0].toUpperCase() + text.slice(1);
 const lightTouch = haptic;
+
+// Shows a temperature the way it was logged: Oura-style deviations get a sign, Fahrenheit and Celsius get their unit.
+function formatTemp(temp) {
+  if (typeof temp !== "number") return "";
+  if (Math.abs(temp) < 5) return `${temp > 0 ? "+" : temp < 0 ? "−" : ""}${Math.abs(temp).toFixed(2)}°`;
+  return `${temp.toFixed(2)}°${temp > 50 ? "F" : "C"}`;
+}
 
 // Manual entries win over Oura for the same day.
 function mergedDays() {
@@ -115,17 +122,28 @@ function buildDayMarks(days, today, status) {
   finished.filter((cycle) => cycle.ovulation).forEach((cycle) => addWindow(addDays(cycle.ovulation.ovulationDate, -5), addDays(cycle.ovulation.ovulationDate, 1)));
   const prediction = status.prediction;
   const predictedPeriodDates = new Set();
+  const predictedOvulationDates = new Set();
   if (prediction) {
     const cycleShift = Math.round(prediction.meanLength);
+    if (!status.ovulation) predictedOvulationDates.add(prediction.predictedOvulation);
+    predictedOvulationDates.add(addDays(prediction.predictedOvulation, cycleShift));
     addWindow(prediction.fertileStart, prediction.fertileEnd);
     addWindow(addDays(prediction.fertileStart, cycleShift), addDays(prediction.fertileEnd, cycleShift));
     [prediction.nextPeriodStart, addDays(prediction.nextPeriodStart, cycleShift)].forEach((start) => {
       for (let offset = 0; offset < 4; offset++) predictedPeriodDates.add(addDays(start, offset));
     });
   }
+  // Peak fertility: the two days before ovulation and the day itself, confirmed or predicted.
+  const peakDates = new Set();
+  [...ovulationDates, ...predictedOvulationDates].forEach((date) => { for (let back = 0; back <= 2; back++) peakDates.add(addDays(date, -back)); });
   return (date) => ({
     period: Boolean(days[date]?.period),
     ovulation: ovulationDates.has(date),
+    predictedOvulation: predictedOvulationDates.has(date) && date >= today && !ovulationDates.has(date),
+    peak: peakDates.has(date) && (fertileDates.has(date) || ovulationDates.has(date)),
+    sex: Boolean(days[date]?.sex),
+    symptoms: days[date]?.symptoms?.length || 0,
+    test: Boolean(days[date]?.lhTest || days[date]?.pregnancyTest),
     fertile: fertileDates.has(date),
     predictedPeriod: predictedPeriodDates.has(date) && !days[date]?.period && date >= today,
     logged: Boolean(days[date] && (days[date].temp !== undefined || days[date].symptoms?.length || days[date].notes || days[date].lhTest || days[date].sex || days[date].pregnancyTest)),
@@ -137,7 +155,7 @@ function buildDayMarks(days, today, status) {
 const header = (title, subtitle = "", extra = "") => `<div class="header"><button class="icon-button" id="open-drawer" aria-label="Menu">${icon("menu")}</button><div class="titles"><h1>${title}</h1>${subtitle ? `<div class="muted">${subtitle}</div>` : ""}</div>${extra}</div>`;
 
 // The status ring: a colored arc for progress through the cycle, with a big number in the middle.
-function ringHtml({ label, big, small, progress }) {
+function ringHtml({ label, big, small, progress, extra = "" }) {
   const circumference = 2 * Math.PI * 100;
   const isNumber = /^\d+$/.test(String(big));
   const wordy = !isNumber && String(big).length > 2; // words get a smaller size than numbers and emoji
@@ -145,7 +163,7 @@ function ringHtml({ label, big, small, progress }) {
       <stop offset="0" stop-color="var(--status-2)"/><stop offset="1" stop-color="var(--status)"/></linearGradient></defs>
     <circle class="track" cx="116" cy="116" r="100" fill="none" stroke-width="16"/>
     <circle class="progress" id="ring-progress" cx="116" cy="116" r="100" fill="none" stroke="url(#ring-gradient)" stroke-width="16" stroke-dasharray="${circumference}" stroke-dashoffset="${circumference}" data-target="${circumference * (1 - progress)}"/></svg>
-    <div class="center">${label ? `<div class="ring-label">${escapeHtml(label)}</div>` : ""}<div class="big ${wordy ? "wordy" : ""}" ${isNumber ? `data-count="${big}"` : ""}>${escapeHtml(big)}</div>${small ? `<div class="small">${escapeHtml(small)}</div>` : ""}</div></div>`;
+    <div class="center">${label ? `<div class="ring-label">${escapeHtml(label)}</div>` : ""}<div class="big ${wordy ? "wordy" : ""}" ${isNumber ? `data-count="${big}"` : ""}>${escapeHtml(big)}</div>${small ? `<div class="small">${escapeHtml(small)}</div>` : ""}${extra}</div></div>`;
 }
 
 const statusPill = (text, tone) => `<div class="status-pill ${tone}"><span class="pulse"></span>${escapeHtml(text)}</div>`;
@@ -203,14 +221,18 @@ function renderToday() {
     `Luteal phase about ${Math.round(prediction.lutealDays)} days`,
   ] : ["Log at least one full cycle to see predictions."];
   const daysToPeriod = prediction ? daysBetween(today, prediction.nextPeriodStart) : null;
+  const forecast = periodForecast(status, today, days);
+  const todayTemp = days[today]?.temp;
+  const tempLine = status.cycleDay ? `<button class="ring-temp ${typeof todayTemp === "number" ? "" : "empty"} ${days[today]?.badNight ? "ignored" : ""}" data-log-date="${today}" aria-label="Today's temperature">${icon("thermo")}<span>${typeof todayTemp === "number" ? formatTemp(todayTemp) : "Add temp"}</span></button>` : "";
 
   return `${todayHeader}
     <div class="hero ${status.color}">
-      ${ringHtml({ label: status.cycleDay ? "Cycle day" : "", big: status.cycleDay || "Start", small: status.cycleDay ? `of about ${cycleLength}` : "Log a period", progress })}
+      ${ringHtml({ label: status.cycleDay ? "Cycle day" : "", big: status.cycleDay || "Start", small: status.cycleDay ? `of about ${cycleLength}` : "Log a period", progress, extra: tempLine })}
       ${statusPill(wording.headline, status.color)}
       ${wording.subline ? `<div class="summary">${escapeHtml(wording.subline)}</div>` : ""}
     </div>
     ${phase ? `<div class="phase"><b>${phase.name}</b><span>${phase.hint}</span></div>` : ""}
+    ${forecast ? `<div class="forecast-card"><span class="forecast-icon">${icon("drop")}</span><div><b>${forecast.title}</b><p>${escapeHtml(forecast.text)}</p></div></div>` : ""}
     ${wording.warning ? `<div class="warning">${wording.warning}</div>` : ""}
     ${alertsHtml(alerts)}
     <div class="card week">${weekHtml}</div>
@@ -219,10 +241,48 @@ function renderToday() {
       <button class="tile lh ${positiveToday ? "on" : ""}" id="quick-lh"><span class="tile-icon">${icon("test")}</span><span class="tile-text"><b>LH test</b><small>${positiveToday ? "Positive ✓" : "Positive today?"}</small></span></button>
     </div>
     ${logButton}
-    ${daysToPeriod !== null && daysToPeriod >= 0 ? `<div class="countdown"><span>Next period</span><b>${daysToPeriod === 0 ? "Today" : daysToPeriod === 1 ? "Tomorrow" : `in ${daysToPeriod} days`}</b></div>` : ""}
+    ${!forecast && daysToPeriod !== null && daysToPeriod >= 0 ? `<div class="countdown"><span>Next period</span><b>${daysToPeriod === 0 ? "Today" : daysToPeriod === 1 ? "Tomorrow" : `in ${daysToPeriod} days`}</b></div>` : ""}
     <h2>Details</h2>
     <details><summary>Why ${status.color === "green" ? "green" : "red"}?</summary><ul>${status.reasons.map((reason) => `<li>${escapeHtml(reason)}</li>`).join("")}</ul></details>
     <details><summary>Cycle forecast</summary><ul>${details.map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul></details>`;
+}
+
+// Cycle day and phase for any date: from logged periods in the past, from the forecast in the future.
+function cycleFacts(date, days, today, status) {
+  const prediction = status.prediction;
+  const cycleLength = prediction ? Math.round(prediction.meanLength) : null;
+  if (prediction && date >= prediction.nextPeriodStart) {
+    const offset = daysBetween(prediction.nextPeriodStart, date) % cycleLength;
+    return { cycleDay: offset + 1, ovulationDay: cycleLength - Math.round(prediction.lutealDays) };
+  }
+  const { finished, current } = buildCycles(days, today);
+  const cycle = [...finished, current].filter((item) => item && item.start <= date).pop();
+  if (!cycle) return { cycleDay: null, ovulationDay: null };
+  const ovulationDay = cycle.ovulation ? daysBetween(cycle.start, cycle.ovulation.ovulationDate) + 1
+    : prediction ? daysBetween(cycle.start, prediction.predictedOvulation) + 1 : null;
+  return { cycleDay: daysBetween(cycle.start, date) + 1, ovulationDay };
+}
+
+// The callout under the calendar: what the tapped day is, its cycle day, how fertile, and (up to today) its status.
+function dayCallout(date, days, today, status, marks) {
+  const { cycleDay, ovulationDay } = cycleFacts(date, days, today, status);
+  const title = marks.ovulation ? "Ovulation" : marks.predictedOvulation ? "Ovulation predicted" : marks.period ? "Period"
+    : marks.predictedPeriod ? "Period predicted" : marks.fertile ? "Fertile window"
+    : cycleDay && ovulationDay ? (cycleDay < ovulationDay ? "Follicular phase" : "Luteal phase") : "No cycle data";
+  const hasForecast = Boolean(status.prediction) || marks.ovulation || marks.fertile;
+  const fertility = !hasForecast ? "" : marks.ovulation || marks.peak ? "Peak fertility" : marks.fertile ? "High fertility" : "Low fertility";
+  const facts = [cycleDay && `Cycle day ${cycleDay}`, fertility].filter(Boolean).join(", ");
+  let pill = "";
+  if (date <= today && cycleDay) {
+    // Replays the app with only what was known that day, so the color matches what it showed then.
+    const knownSoFar = Object.fromEntries(Object.entries(days).filter(([day]) => day <= date));
+    const dayStatus = dailyStatus(knownSoFar, date);
+    pill = statusPill(describeStatus(dayStatus, settings.mode).headline, dayStatus.color);
+  } else if (date > today && hasForecast) {
+    pill = statusPill(settings.mode === "birth_control" ? "Prediction, not a green day" : "Prediction", "calm");
+  }
+  const tone = marks.ovulation || marks.predictedOvulation ? "ovulation" : marks.period || marks.predictedPeriod ? "period" : marks.fertile ? "fertile" : "plain";
+  return { title, facts, pill, tone };
 }
 
 function renderCalendar() {
@@ -237,25 +297,39 @@ function renderCalendar() {
   for (let dayNumber = 1; dayNumber <= daysInMonth; dayNumber++) {
     const date = `${calendarMonth}-${String(dayNumber).padStart(2, "0")}`;
     const marks = marksFor(date);
-    const classes = ["cell", date === today && "today", date === calendarSelected && "selected", marks.period && "period", marks.ovulation && "ovulation", marks.fertile && !marks.period && !marks.ovulation && "fertile", marks.predictedPeriod && "predicted-period"].filter(Boolean).join(" ");
-    cells.push(`<button class="${classes}" data-select-date="${date}">${dayNumber}${marks.logged ? '<span class="mark"></span>' : ""}</button>`);
+    const classes = ["cell", date === today && "today", date === calendarSelected && "selected", marks.period && "period", marks.ovulation && "ovulation", marks.fertile && !marks.period && !marks.ovulation && "fertile", marks.predictedPeriod && "predicted-period", marks.predictedOvulation && "predicted-ovulation"].filter(Boolean).join(" ");
+    const dots = [marks.sex && '<i class="m-sex"></i>', marks.symptoms && '<i class="m-symptom"></i>', marks.test && '<i class="m-test"></i>'].filter(Boolean).join("");
+    cells.push(`<button class="${classes}" data-select-date="${date}"><span class="num">${dayNumber}</span>${dots ? `<span class="marks">${dots}</span>` : ""}</button>`);
   }
 
   const selectedMarks = marksFor(calendarSelected);
   const entry = days[calendarSelected] || {};
-  const tags = [selectedMarks.period && "Period", selectedMarks.fertile && "Fertile window", selectedMarks.ovulation && "Ovulation", selectedMarks.predictedPeriod && "Predicted period",
-    entry.lhTest && `${capitalize(entry.lhTest)} ovulation test`, entry.sex && `${capitalize(entry.sex)} sex`, entry.pregnancyTest && `${capitalize(entry.pregnancyTest)} pregnancy test`].filter(Boolean);
+  const callout = dayCallout(calendarSelected, days, today, status, selectedMarks);
+  const inThisMonth = calendarSelected.slice(0, 7) === calendarMonth;
+  const column = (leadingBlanks + Number(calendarSelected.slice(8)) - 1) % 7;
+  const logged = [
+    entry.sex && `<span class="tag t-sex">♥ ${capitalize(entry.sex)} sex</span>`,
+    entry.lhTest && `<span class="tag t-test">${capitalize(entry.lhTest)} ovulation test</span>`,
+    entry.pregnancyTest && `<span class="tag t-test">${capitalize(entry.pregnancyTest)} pregnancy test</span>`,
+    typeof entry.temp === "number" && `<span class="tag">${icon("thermo")}${formatTemp(entry.temp)}${entry.badNight ? " (ignored)" : ""}</span>`,
+    ...(entry.symptoms || []).map((name) => `<span class="tag">${symptomEmoji(name)} ${escapeHtml(name)}</span>`),
+  ].filter(Boolean);
   const recentDates = Object.keys(manualDays).filter((date) => Object.keys(manualDays[date]).length).sort().reverse().slice(0, 6);
-  const recentLabel = (entryForDate) => entryForDate.period ? "Period" : entryForDate.symptoms?.[0] ?? (typeof entryForDate.temp === "number" ? "Temperature" : "Note");
+  const recentLabel = (entryForDate) => entryForDate.period ? "Period" : entryForDate.symptoms?.[0] ? `${symptomEmoji(entryForDate.symptoms[0])} ${entryForDate.symptoms[0]}` : typeof entryForDate.temp === "number" ? "Temperature" : "Note";
 
   return `${header(prettyDate(firstOfMonth, { month: "long", year: "numeric" }))}
     <div class="month-tools"><button class="chip" id="month-prev" aria-label="Previous month">‹</button><button class="chip" id="month-today">Today</button><button class="chip" id="month-next" aria-label="Next month">›</button></div>
     <div class="month-swipe ${monthSlide}"><div class="grid">${["S", "M", "T", "W", "T", "F", "S"].map((letter) => `<div class="dow">${letter}</div>`).join("")}${cells.join("")}</div></div>
-    <div class="legend"><span><i style="background:var(--period)"></i>Period</span><span><i style="background:color-mix(in srgb,var(--bad) 40%,transparent)"></i>Fertile</span><span><i style="background:var(--good)"></i>Ovulation</span><span><i style="border:2px dashed var(--period)"></i>Predicted</span></div>
-    <div class="card"><div class="day-card-top"><h3>${prettyDate(calendarSelected, { weekday: "long", month: "long", day: "numeric" })}</h3><button class="chip on" data-log-date="${calendarSelected}">${Object.keys(entry).length ? "Edit" : "Log"}</button></div>
-      <div class="chips">${tags.length ? tags.map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("") : Object.keys(entry).length ? "" : '<span class="muted">Nothing logged.</span>'}</div>
-      ${typeof entry.temp === "number" ? `<p class="muted">Temperature ${entry.temp.toFixed(2)}${entry.badNight ? " (ignored)" : ""}</p>` : ""}
-      ${entry.symptoms?.length ? `<p class="muted">${entry.symptoms.map(escapeHtml).join(", ")}</p>` : ""}${entry.notes ? `<p>${escapeHtml(entry.notes)}</p>` : ""}</div>
+    <div class="callout ${callout.tone} ${inThisMonth ? "pointed" : ""}" style="--col:${column}" data-date="${calendarSelected}">
+      <div class="day-card-top"><span class="muted">${prettyDate(calendarSelected, { weekday: "long", month: "long", day: "numeric" })}</span><button class="chip on" data-log-date="${calendarSelected}">${Object.keys(manualDays[calendarSelected] || {}).length ? "Edit" : "Log"}</button></div>
+      <div class="callout-title">${escapeHtml(callout.title)}</div>
+      ${callout.facts ? `<div class="callout-facts">${escapeHtml(callout.facts)}</div>` : ""}
+      ${callout.pill}
+      ${logged.length ? `<div class="chips logged">${logged.join("")}</div>` : ""}
+      ${entry.notes ? `<p class="callout-note">${escapeHtml(entry.notes)}</p>` : ""}
+    </div>
+    <div class="legend"><span><i style="background:var(--period)"></i>Period</span><span><i style="background:color-mix(in srgb,var(--bad) 40%,transparent)"></i>Fertile</span><span><i style="background:var(--good)"></i>Ovulation</span><span><i style="border:2px dashed var(--period)"></i>Predicted</span>
+      <span><i class="m-sex"></i>Sex</span><span><i class="m-symptom"></i>Symptoms</span><span><i class="m-test"></i>Test</span></div>
     ${recentDates.length ? `<h2>Recent entries <span class="hint">swipe left to delete</span></h2>${recentDates.map((date) => `<div class="swipe-wrap"><button class="swipe-delete" data-delete-date="${date}">Delete</button><button class="row swipe-item" data-log-date="${date}"><div class="grow">${prettyDate(date, { weekday: "short", month: "short", day: "numeric" })}</div><div class="value">${escapeHtml(recentLabel(manualDays[date]))}</div></button></div>`).join("")}` : ""}`;
 }
 
@@ -392,6 +466,69 @@ function openSheet(html, bind, action) {
 
 function closeSheet() { const holder = document.getElementById("sheet-holder"); if (holder) dismissSheet(holder); }
 
+// ---- Symptom and mood picker ----
+
+// Groups with a pick start open; so do the busiest ones. Search shows every match across all groups.
+const OPEN_BY_DEFAULT = new Set(["mood", "pain", "body"]);
+
+function symptomPickerHtml(chosen) {
+  const picked = new Set(chosen);
+  const unknown = chosen.filter((name) => !SYMPTOM_INDEX.has(name)); // from older versions, kept so saving never drops them
+  const groups = unknown.length ? [...SYMPTOM_GROUPS, { id: "other", title: "Other", items: unknown.map((name) => [name, "•"]) }] : SYMPTOM_GROUPS;
+  const total = SYMPTOM_INDEX.size;
+  return `<div class="symptom-search"><input type="text" id="symptom-search" placeholder="Search ${total} symptoms and moods" autocapitalize="off" enterkeyhint="search"></div>
+    <p class="muted symptom-empty" hidden>Nothing matches. Try another word, or add it to Notes.</p>
+    ${groups.map((group) => {
+      const count = group.items.filter(([name]) => picked.has(name)).length;
+      const open = count || OPEN_BY_DEFAULT.has(group.id);
+      const item = ([name, emoji]) => group.grid
+        ? `<button type="button" class="mood ${picked.has(name) ? "on" : ""}" data-symptom="${escapeHtml(name)}"><span class="emoji">${emoji}</span><span class="mood-name">${escapeHtml(name)}</span></button>`
+        : `<button type="button" class="chip sym ${picked.has(name) ? "on" : ""}" data-symptom="${escapeHtml(name)}"><span class="emoji">${emoji}</span>${escapeHtml(name)}</button>`;
+      return `<section class="sym-group ${open ? "open" : ""}" data-sym-group="${group.id}" ${group.single ? "data-single" : ""}>
+        <button type="button" class="sym-head"><b>${group.title}</b>${group.single ? '<span class="sym-hint">pick one</span>' : ""}<span class="sym-count" ${count ? "" : "hidden"}>${count}</span><span class="sym-chevron">›</span></button>
+        <div class="sym-items ${group.grid ? "mood-grid" : "chips"}">${group.items.map(item).join("")}</div></section>`;
+    }).join("")}`;
+}
+
+function bindSymptomPicker(sheet) {
+  const updateCount = (section) => {
+    const badge = section.querySelector(".sym-count");
+    const count = section.querySelectorAll("[data-symptom].on").length;
+    badge.textContent = count;
+    badge.hidden = !count;
+  };
+  sheet.querySelectorAll(".sym-head").forEach((head) => head.addEventListener("click", () => {
+    lightTouch();
+    head.parentElement.classList.toggle("open");
+  }));
+  sheet.querySelectorAll("[data-symptom]").forEach((button) => button.addEventListener("click", () => {
+    lightTouch();
+    const section = button.closest(".sym-group");
+    const turningOn = !button.classList.contains("on");
+    if (turningOn && section.hasAttribute("data-single")) section.querySelectorAll("[data-symptom].on").forEach((other) => other.classList.remove("on"));
+    button.classList.toggle("on", turningOn);
+    updateCount(section);
+  }));
+  // Filters in place (no redraw), so typing in the search box never stutters.
+  const search = sheet.querySelector("#symptom-search");
+  search.addEventListener("input", () => {
+    const query = search.value.trim().toLowerCase();
+    let matches = 0;
+    sheet.querySelectorAll(".sym-group").forEach((section) => {
+      let shown = 0;
+      section.querySelectorAll("[data-symptom]").forEach((button) => {
+        const hit = !query || button.dataset.symptom.toLowerCase().includes(query) || section.querySelector(".sym-head b").textContent.toLowerCase().includes(query);
+        button.hidden = !hit;
+        shown += hit;
+      });
+      section.hidden = !shown;
+      section.classList.toggle("searching", Boolean(query));
+      matches += shown;
+    });
+    sheet.querySelector(".symptom-empty").hidden = matches > 0;
+  });
+}
+
 function openLogSheet(date) {
   const entry = manualDays[date] || {};
   const ouraTemp = ouraDays[date]?.temp;
@@ -408,8 +545,8 @@ function openLogSheet(date) {
       <label class="field">Ovulation test</label><div class="chips">${choice("lh", "lhTest", yesNo)}</div>
       <label class="field">Sex</label><div class="chips">${choice("sex", "sex", [["protected", "Protected"], ["unprotected", "Unprotected"]])}</div>
       <label class="field">Pregnancy test</label><div class="chips">${choice("preg", "pregnancyTest", yesNo)}</div>
-      <label class="field">Symptoms</label>
-      <div class="chips">${SYMPTOMS.map((name) => `<button class="chip ${entry.symptoms?.includes(name) ? "on" : ""}" data-symptom="${name}">${name}</button>`).join("")}</div>
+      <label class="field">How do you feel</label>
+      ${symptomPickerHtml(entry.symptoms || [])}
       <label class="field">Notes</label><textarea id="log-notes" rows="2" placeholder="Anything worth remembering">${escapeHtml(entry.notes)}</textarea>
     </div>`, (sheet) => {
     // The phone's decimal keypad has no minus key, so this flips the sign.
@@ -418,7 +555,8 @@ function openLogSheet(date) {
       field.value = field.value.startsWith("-") ? field.value.slice(1) : field.value ? `-${field.value}` : "-";
       field.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    sheet.querySelectorAll(".chip:not(#temp-sign)").forEach((chip) => chip.addEventListener("click", () => {
+    bindSymptomPicker(sheet);
+    sheet.querySelectorAll(".chip:not(#temp-sign):not([data-symptom])").forEach((chip) => chip.addEventListener("click", () => {
       lightTouch();
       const turningOn = !chip.classList.contains("on");
       if (chip.dataset.group) sheet.querySelectorAll(`[data-group="${chip.dataset.group}"]`).forEach((other) => other.classList.remove("on"));

@@ -145,6 +145,11 @@ button.row:active, label.row:active { transform: scale(.98); background: var(--r
 .ring .big:not([data-count]) { font-size: 56px; }
 .ring .big.wordy { font-size: 30px; letter-spacing: -.01em; padding: 0 28px; }
 .ring .small { color: var(--muted); font-size: 14px; }
+.ring-temp { display: inline-flex; align-items: center; gap: 4px; margin-top: 8px; padding: 4px 11px 4px 8px; border: 0; border-radius: 999px; background: color-mix(in srgb, var(--status) 14%, transparent); color: var(--ink); font: 700 15px var(--round); font-variant-numeric: tabular-nums; transition: transform .2s var(--spring); }
+.ring-temp:active { transform: scale(.92); }
+.ring .ring-temp svg { transform: none; overflow: visible; width: 16px; height: 16px; fill: none; stroke: var(--status); stroke-width: 2.2; stroke-linecap: round; }
+.ring-temp.empty { color: var(--muted); font-weight: 600; font-size: 13px; background: var(--raised); }
+.ring-temp.ignored span { text-decoration: line-through; opacity: .6; }
 .status-pill { display: inline-flex; align-items: center; gap: 9px; padding: 10px 18px; border-radius: 999px; font: 700 18px var(--round);
   color: var(--status); background: color-mix(in srgb, var(--status) 14%, var(--card)); border: 1px solid color-mix(in srgb, var(--status) 28%, transparent); }
 .status-pill.green { --status: var(--good); } .status-pill.red { --status: var(--bad); } .status-pill.calm { --status: var(--accent-2); font-size: 15px; }
@@ -153,6 +158,12 @@ button.row:active, label.row:active { transform: scale(.98); background: var(--r
 .summary { color: var(--muted); }
 .phase { display: grid; gap: 2px; text-align: center; margin: 12px 16px 6px; font-size: 14px; color: var(--muted); }
 .phase b { color: var(--ink); font: 700 16px var(--round); }
+
+/* "Period predicted" card */
+.forecast-card { display: flex; gap: 12px; align-items: flex-start; margin: 12px 0; padding: 14px 16px; border-radius: var(--radius); background: color-mix(in srgb, var(--period) 12%, var(--card)); border: 1px solid color-mix(in srgb, var(--period) 28%, var(--line)); box-shadow: var(--shadow); }
+.forecast-card b { font: 700 16px var(--round); } .forecast-card p { margin: 2px 0 0; color: var(--muted); font-size: 14px; line-height: 1.4; }
+.forecast-icon { flex: none; display: grid; place-items: center; width: 36px; height: 36px; border-radius: 12px; background: var(--period); color: #fff; }
+.forecast-icon svg { width: 20px; height: 20px; fill: currentColor; fill-opacity: .3; stroke: currentColor; stroke-width: 2; }
 .warning { margin: 10px 0; padding: 11px 14px; border-radius: var(--radius-small); background: color-mix(in srgb, var(--warn) 14%, transparent); color: var(--warn); font-size: 13px; text-align: center; }
 .alert { margin: 10px 0; padding: 13px 15px; border-radius: var(--radius-small); font-size: 14px; background: color-mix(in srgb, var(--accent) 13%, var(--card)); border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent); }
 .alert.warn { background: color-mix(in srgb, var(--warn) 14%, var(--card)); border-color: color-mix(in srgb, var(--warn) 25%, transparent); }
@@ -215,8 +226,34 @@ details ul { margin: 0; padding: 0 16px 14px 34px; color: var(--muted); font-siz
 .cell.today { box-shadow: 0 0 0 2px var(--accent); font-weight: 800; }
 .cell.selected { box-shadow: 0 0 0 2px var(--ink); transform: scale(1.04); z-index: 1; }
 .cell.today.selected { box-shadow: 0 0 0 2px var(--accent), 0 0 0 4px var(--ink); }
-.cell .mark { position: absolute; bottom: 5px; left: 50%; width: 5px; height: 5px; margin-left: -2.5px; border-radius: 50%; background: var(--accent); }
-.cell.period .mark, .cell.ovulation .mark { background: #fff; }
+.cell.predicted-ovulation { outline: 2px dashed color-mix(in srgb, var(--good) 75%, transparent); outline-offset: -4px; }
+/* Small marks along the bottom of a day: heart for sex, dots for symptoms and tests. */
+.cell .marks { position: absolute; left: 0; right: 0; bottom: 4px; display: flex; justify-content: center; gap: 2px; pointer-events: none; }
+.m-sex, .m-symptom, .m-test { display: inline-block; width: 6px; height: 6px; border-radius: 50%; flex: none; }
+.m-sex { background: var(--bad); width: 7px; height: 7px; border-radius: 0; transform: rotate(-45deg) scale(.8); position: relative; }
+.m-sex::before, .m-sex::after { content: ""; position: absolute; width: 7px; height: 7px; border-radius: 50%; background: inherit; }
+.m-sex::before { top: -3.5px; left: 0; } .m-sex::after { left: 3.5px; top: 0; }
+.m-symptom { background: var(--accent-2); }
+.m-test { background: var(--warn); border-radius: 2px; }
+.cell.period .marks i, .cell.ovulation .marks i { box-shadow: 0 0 0 1px rgb(255 255 255 / .9); }
+.cell.period .m-sex::before, .cell.period .m-sex::after, .cell.ovulation .m-sex::before, .cell.ovulation .m-sex::after { box-shadow: none; }
+.legend .m-sex { margin: 0 8px 0 2px; vertical-align: 0; } .legend .m-symptom, .legend .m-test { width: 8px; height: 8px; }
+
+/* The callout for the tapped day, with a little pointer up to its column. */
+.callout { --tone: var(--accent); position: relative; margin: 14px 0 6px; padding: 14px 16px 16px; border-radius: var(--radius); background: color-mix(in srgb, var(--tone) 10%, var(--card)); border: 1px solid color-mix(in srgb, var(--tone) 28%, var(--line)); box-shadow: var(--shadow); animation: rise .3s var(--ease); }
+.callout.pointed::before { content: ""; position: absolute; top: -8px; width: 14px; height: 14px; margin-left: -7px; background: inherit; border: inherit; border-right: 0; border-bottom: 0; transform: rotate(45deg); border-radius: 3px 0 0 0;
+  left: calc(var(--col) * ((100% - 30px) / 7 + 5px) + (100% - 30px) / 14); background: color-mix(in srgb, var(--tone) 10%, var(--card)); }
+.callout.period { --tone: var(--period); } .callout.ovulation { --tone: var(--good); } .callout.fertile { --tone: var(--bad); } .callout.plain { --tone: var(--muted); }
+.callout .day-card-top { margin-bottom: 4px; } .callout .day-card-top .muted { font-weight: 600; }
+.callout-title { font: 800 24px/1.15 var(--round); letter-spacing: -.02em; color: var(--ink); }
+.callout-facts { margin: 3px 0 10px; color: var(--muted); font-size: 15px; font-weight: 600; }
+.callout .status-pill { padding: 7px 14px; font-size: 14px; gap: 7px; }
+.callout .status-pill .pulse { width: 7px; height: 7px; }
+.callout .logged { margin-top: 12px; gap: 6px; }
+.callout .tag { display: inline-flex; align-items: center; gap: 5px; background: color-mix(in srgb, var(--ink) 6%, var(--card)); }
+.callout .tag svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; }
+.callout .t-sex { color: var(--bad); } .callout .t-test { color: var(--warn); }
+.callout-note { margin: 10px 0 0; font-size: 15px; }
 .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 14px 6px; color: var(--muted); font-size: 13px; }
 .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; vertical-align: -1px; }
 .day-card-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; } .day-card-top h3 { margin: 0; font-size: 17px; }
@@ -321,3 +358,28 @@ input:focus, textarea:focus { outline: none; border-color: var(--accent); box-sh
 .swipe-wrap:has(.swiped) .swipe-delete { visibility: visible; }
 
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+/* ===== Symptom and mood picker in the log sheet ===== */
+.symptom-search { margin-bottom: 6px; }
+.sym-group { border-bottom: 1px solid var(--line); }
+.sym-group[hidden], .sym-items [hidden] { display: none !important; }
+.sym-head { display: flex; align-items: center; gap: 8px; width: 100%; padding: 13px 2px; border: 0; background: none; text-align: left; }
+.sym-head b { font: 700 16px var(--round); }
+.sym-hint { color: var(--muted); font-size: 12px; }
+.sym-count { margin-left: auto; min-width: 22px; padding: 1px 7px; border-radius: 999px; background: var(--accent); color: var(--on-accent); font: 700 13px/20px var(--round); text-align: center; }
+.sym-count[hidden] { display: none; }
+.sym-chevron { margin-left: auto; color: var(--muted); font-size: 22px; line-height: 1; transition: transform .3s var(--spring); }
+.sym-count:not([hidden]) + .sym-chevron { margin-left: 4px; }
+.sym-group.open .sym-chevron, .sym-group.searching .sym-chevron { transform: rotate(90deg); }
+.sym-items { display: none; padding: 0 0 14px; }
+.sym-group.open .sym-items.chips, .sym-group.searching .sym-items.chips { display: flex; animation: rise .3s var(--ease); }
+.sym-group.open .sym-items.mood-grid, .sym-group.searching .sym-items.mood-grid { display: grid; animation: rise .3s var(--ease); }
+.chip.sym { display: inline-flex; align-items: center; gap: 6px; padding: 8px 13px 8px 10px; font-size: 14px; }
+.chip.sym .emoji { font-size: 16px; line-height: 1; }
+.mood-grid { grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.mood { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 10px 2px 8px; border-radius: 16px; border: 1px solid var(--line); background: var(--raised); color: var(--ink); transition: transform .2s var(--spring), background .2s, box-shadow .2s; }
+.mood:active { transform: scale(.92); }
+.mood .emoji { font-size: 28px; line-height: 1.1; transition: transform .25s var(--spring); }
+.mood-name { font-size: 11.5px; font-weight: 600; line-height: 1.2; text-align: center; letter-spacing: -.01em; overflow-wrap: normal; }
+.mood.on { background: color-mix(in srgb, var(--accent) 22%, var(--card)); border-color: var(--accent); box-shadow: 0 4px 12px color-mix(in srgb, var(--accent) 25%, transparent); }
+.mood.on .emoji { transform: scale(1.15); }

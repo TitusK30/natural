@@ -69,6 +69,23 @@ export function safetyAudit(days, today) {
   return totalDays ? { totalDays, greenDays, redDays, greenInFertileWindow } : null;
 }
 
+const NUMBER_WORDS = ["zero", "one", "two", "three", "four", "five"];
+
+// The "period predicted" card on Today, shown in the last few days before the predicted start.
+// A drop in waking temperature back below the raised level is the usual sign the period is about to start.
+export function periodForecast(status, today, days = {}) {
+  const prediction = status.prediction;
+  if (!prediction || !status.cycleDay || days[today]?.period) return null;
+  const daysUntil = daysBetween(today, prediction.nextPeriodStart);
+  if (daysUntil < 0 || daysUntil > 4) return null;
+  const when = daysUntil === 0 ? "today" : daysUntil === 1 ? "tomorrow" : `in ${NUMBER_WORDS[daysUntil]} days`;
+  return {
+    daysUntil,
+    title: daysUntil === 0 ? "Period predicted today" : "Period predicted",
+    text: `Your next period is predicted ${when}. Keep an eye out for a dip in your temperature.`,
+  };
+}
+
 // Short, human messages for the Today screen.
 export function buildAlerts({ days, today, status, mode, isFertileDate }) {
   const alerts = [];
@@ -81,9 +98,6 @@ export function buildAlerts({ days, today, status, mode, isFertileDate }) {
 
   if (prediction && status.cycleDay) {
     const daysUntilPeriod = daysBetween(today, prediction.nextPeriodStart);
-    if (daysUntilPeriod >= 0 && daysUntilPeriod <= 3) {
-      alerts.push({ tone: "info", text: daysUntilPeriod === 0 ? "Your period is expected today." : `Your period is expected in ${daysUntilPeriod} day${daysUntilPeriod === 1 ? "" : "s"}.` });
-    }
     if (daysUntilPeriod <= -2) {
       alerts.push({ tone: "warn", text: `Your period is ${-daysUntilPeriod} days later than predicted. Consider taking a pregnancy test.` });
     }
