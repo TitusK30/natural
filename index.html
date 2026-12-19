@@ -5,18 +5,23 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Natural">
-  <meta name="theme-color" content="#f7f4ef">
+  <meta name="theme-color" content="#0d0e11">
   <link rel="manifest" href="manifest.webmanifest">
-  <link rel="apple-touch-icon" href="icon.png">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
   <link rel="stylesheet" href="style.css">
+  <script>/* set theme before first paint */
+    (() => { const t = (JSON.parse(localStorage.getItem("natural.settings") || "{}")).theme || "auto";
+      document.documentElement.dataset.theme = t === "auto" ? (matchMedia("(prefers-color-scheme: light)").matches ? "daylight" : "dusk") : t; })();
+  </script>
   <title>Natural</title>
 </head>
 <body>
   <main id="app"></main>
   <nav>
-    <button data-tab="today">Today</button>
-    <button data-tab="charts">Charts</button>
-    <button data-tab="settings">Settings</button>
+    <button data-tab="today"></button>
+    <button data-tab="calendar"></button>
+    <button data-tab="charts"></button>
+    <button data-tab="settings"></button>
   </nav>
   <script type="module" src="app.js"></script>
 </body>
