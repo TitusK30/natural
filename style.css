@@ -1,0 +1,21 @@
+:root { --bg: #f7f4ef; --card: #fff; --text: #2b2b2b; --muted: #7a756c; --green: #3f8f5b; --red: #c0443b; --amber: #c58a1f; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.4 -apple-system, system-ui, sans-serif; }
+main { padding: 16px 16px calc(80px + env(safe-area-inset-bottom)); max-width: 520px; margin: 0 auto; }
+nav { position: fixed; bottom: 0; left: 0; right: 0; display: flex; background: var(--card); border-top: 1px solid #e5e0d8; padding-bottom: env(safe-area-inset-bottom); }
+nav button { flex: 1; padding: 14px; border: 0; background: none; font-size: 15px; color: var(--muted); }
+nav button.active { color: var(--text); font-weight: 600; }
+.card { background: var(--card); border-radius: 16px; padding: 16px; margin-bottom: 12px; }
+.status { text-align: center; color: #fff; border-radius: 20px; padding: 28px 16px; margin-bottom: 12px; }
+.status.green { background: var(--green); } .status.red { background: var(--red); }
+.status h1 { margin: 0; font-size: 34px; } .status p { margin: 6px 0 0; opacity: .92; }
+h2 { font-size: 16px; margin: 0 0 8px; }
+ul { margin: 0; padding-left: 20px; } li { margin-bottom: 4px; }
+label { display: block; margin: 10px 0 4px; color: var(--muted); font-size: 14px; }
+input[type=number], input[type=text], input[type=password], input[type=date], select, textarea { width: 100%; padding: 10px; font-size: 16px; border: 1px solid #ddd6cb; border-radius: 10px; background: #fff; }
+.row { display: flex; gap: 8px; align-items: center; } .row > * { flex: 1; }
+button.primary { width: 100%; padding: 12px; margin-top: 12px; border: 0; border-radius: 12px; background: var(--text); color: #fff; font-size: 16px; }
+button.secondary { padding: 10px; border: 1px solid #ddd6cb; border-radius: 10px; background: #fff; font-size: 15px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; } .chips label { margin: 0; padding: 6px 10px; border: 1px solid #ddd6cb; border-radius: 16px; color: var(--text); }
+.muted { color: var(--muted); font-size: 14px; } .warning { color: var(--amber); font-size: 14px; }
+svg { width: 100%; height: auto; }
