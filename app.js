@@ -1,6 +1,6 @@
 import { dailyStatus, buildCycles, cycleLengthHistory, findCycleStarts, addDays, daysBetween } from "./algorithm.js";
 import { buildAlerts, cycleInsights, forecastAccuracy, pregnancyProgress, safetyAudit, toCsv } from "./insights.js";
-import { enhanceInputs, initTouch } from "./touch.js";
+import { enhanceInputs, initTouch, haptic, dismissSheet } from "./touch.js";
 
 const SYMPTOMS = ["Cramps", "Headache", "Bloating", "Mood swings", "Tender breasts", "Spotting", "Sick", "Alcohol", "Poor sleep"];
 const MODE_LABELS = { tracking: "Tracking", conceive: "Trying to conceive", birth_control: "Birth control", pregnant: "Pregnant" };
@@ -19,6 +19,12 @@ const ICONS = {
   disk: "M5 3h12l2 2v16H5z M8 3v6h8V3 M8 21v-7h8v7",
   menu: "M4 7h16 M4 12h16 M4 17h16",
   report: "M6 3h9l4 4v14H6z M14 3v5h5 M9 13h6 M9 17h6",
+  drop: "M12 3s6 6.4 6 11a6 6 0 0 1-12 0c0-4.6 6-11 6-11z",
+  test: "M7 3h10 M9 3v6l-4 9a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-4-9V3 M7.5 14h9",
+  plus: "M12 5v14 M5 12h14",
+  check: "M5 12.5l4.5 4.5L19 7.5",
+  close: "M7 7l10 10M17 7L7 17",
+  thermo: "M10 14V5a2 2 0 0 1 4 0v9a4 4 0 1 1-4 0z",
 };
 const icon = (name) => `<svg viewBox="0 0 24 24"><path d="${ICONS[name]}"/></svg>`;
 
@@ -32,6 +38,8 @@ let currentTab = "today";
 let calendarMonth = todayIso().slice(0, 7);
 let calendarSelected = todayIso();
 let monthSlide = "";
+let glowTone = "";      // tints the background glow on Today (green, red or calm)
+let enteringTab = true; // play the entrance animation only when a tab first appears
 
 function todayIso() {
   const now = new Date();
@@ -42,7 +50,7 @@ const escapeHtml = (text) => String(text ?? "").replace(/[&<>"']/g, (char) => `&
 const prettyDate = (iso, options) => new Date(`${iso}T12:00:00`).toLocaleDateString(undefined, options);
 const shortDate = (iso) => prettyDate(iso, { month: "short", day: "numeric" });
 const capitalize = (text) => text[0].toUpperCase() + text.slice(1);
-const lightTouch = () => navigator.vibrate?.(8);
+const lightTouch = haptic;
 
 // Manual entries win over Oura for the same day.
 function mergedDays() {
@@ -66,7 +74,8 @@ function applyTheme() {
 let toastTimer;
 function toast(message, undo) {
   const element = document.getElementById("toast");
-  element.innerHTML = `<span>${escapeHtml(message)}</span>${undo ? '<button id="toast-undo">Undo</button>' : ""}`;
+  const tone = /fail|first|connect/i.test(message) ? "warn" : message.endsWith("...") ? "busy" : "done";
+  element.innerHTML = `<span class="toast-icon ${tone}">${tone === "warn" ? "!" : tone === "done" ? icon("check") : ""}</span><span class="toast-text">${escapeHtml(message)}</span>${undo ? '<button id="toast-undo">Undo</button>' : ""}`;
   element.classList.add("show");
   element.querySelector("#toast-undo")?.addEventListener("click", () => { undo(); element.classList.remove("show"); });
   clearTimeout(toastTimer);
@@ -125,13 +134,28 @@ function buildDayMarks(days, today, status) {
 
 // ---- Shared pieces ----
 
-const header = (title, subtitle = "") => `<div class="header"><button class="icon-button" id="open-drawer" aria-label="Menu">${icon("menu")}</button><div class="titles"><h1>${title}</h1>${subtitle ? `<div class="muted">${subtitle}</div>` : ""}</div></div>`;
+const header = (title, subtitle = "", extra = "") => `<div class="header"><button class="icon-button" id="open-drawer" aria-label="Menu">${icon("menu")}</button><div class="titles"><h1>${title}</h1>${subtitle ? `<div class="muted">${subtitle}</div>` : ""}</div>${extra}</div>`;
 
-function ringHtml({ headline, small, progress, id }) {
+// The status ring: a colored arc for progress through the cycle, with a big number in the middle.
+function ringHtml({ label, big, small, progress }) {
   const circumference = 2 * Math.PI * 100;
-  return `<div class="ring"><svg viewBox="0 0 232 232"><circle class="track" cx="116" cy="116" r="100" fill="none" stroke-width="14"/>
-    <circle class="progress" id="${id}" cx="116" cy="116" r="100" fill="none" stroke-width="14" stroke-dasharray="${circumference}" stroke-dashoffset="${circumference}" data-target="${circumference * (1 - progress)}"/></svg>
-    <div class="center"><div class="big">${escapeHtml(headline)}</div><div class="small">${escapeHtml(small)}</div></div></div>`;
+  const isNumber = /^\d+$/.test(String(big));
+  const wordy = !isNumber && String(big).length > 2; // words get a smaller size than numbers and emoji
+  return `<div class="ring"><div class="ring-glow"></div><svg viewBox="0 0 232 232"><defs><linearGradient id="ring-gradient" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="var(--status-2)"/><stop offset="1" stop-color="var(--status)"/></linearGradient></defs>
+    <circle class="track" cx="116" cy="116" r="100" fill="none" stroke-width="16"/>
+    <circle class="progress" id="ring-progress" cx="116" cy="116" r="100" fill="none" stroke="url(#ring-gradient)" stroke-width="16" stroke-dasharray="${circumference}" stroke-dashoffset="${circumference}" data-target="${circumference * (1 - progress)}"/></svg>
+    <div class="center">${label ? `<div class="ring-label">${escapeHtml(label)}</div>` : ""}<div class="big ${wordy ? "wordy" : ""}" ${isNumber ? `data-count="${big}"` : ""}>${escapeHtml(big)}</div>${small ? `<div class="small">${escapeHtml(small)}</div>` : ""}</div></div>`;
+}
+
+const statusPill = (text, tone) => `<div class="status-pill ${tone}"><span class="pulse"></span>${escapeHtml(text)}</div>`;
+
+// Consecutive days, ending today or yesterday, that have a temperature. A small reward for logging.
+function loggingStreak(days, today) {
+  let date = typeof days[today]?.temp === "number" ? today : addDays(today, -1);
+  let streak = 0;
+  while (typeof days[date]?.temp === "number") { streak++; date = addDays(date, -1); }
+  return streak;
 }
 
 const alertsHtml = (alerts) => alerts.map((alert) => `<div class="alert ${alert.tone}">${escapeHtml(alert.text)}${alert.action ? '<button class="alert-action" data-alert-action="pregnancy">Switch to pregnancy mode</button>' : ""}</div>`).join("");
@@ -143,49 +167,59 @@ function renderToday() {
   const today = todayIso();
   const status = dailyStatus(days, today);
   const marksFor = buildDayMarks(days, today, status);
-  const todayHeader = header(prettyDate(today, { weekday: "long" }), prettyDate(today, { month: "long", day: "numeric" }));
+  const streak = loggingStreak(days, today);
+  const streakBadge = streak >= 2 ? `<div class="streak" title="Days in a row with a temperature">🔥 ${streak}</div>` : "";
+  const todayHeader = header(prettyDate(today, { weekday: "long" }), prettyDate(today, { month: "long", day: "numeric" }), streakBadge);
 
   const weekHtml = Array.from({ length: 7 }, (_, index) => addDays(today, index - 5)).map((date) => {
     const marks = marksFor(date);
-    const classes = ["day", date === today && "today", date > today && "future", marks.period && "period", marks.ovulation && "ovulation", marks.fertile && !marks.period && !marks.ovulation && "fertile"].filter(Boolean).join(" ");
-    return `<button class="${classes}" data-log-date="${date}"><span>${prettyDate(date, { weekday: "narrow" })}</span><span class="dot">${Number(date.slice(8))}</span></button>`;
+    const classes = ["day", date === today && "today", date > today && "future", marks.period && "period", marks.ovulation && "ovulation", marks.fertile && !marks.period && !marks.ovulation && "fertile", marks.logged && "logged"].filter(Boolean).join(" ");
+    return `<button class="${classes}" data-log-date="${date}"><span class="dow">${prettyDate(date, { weekday: "narrow" })}</span><span class="dot">${Number(date.slice(8))}</span><span class="pip"></span></button>`;
   }).join("");
+  const logButton = `<button class="btn big-btn" data-log-date="${today}">${icon("plus")}<span>${marksFor(today).logged || manualDays[today]?.period ? "Edit today" : "Log today"}</span></button>`;
 
   if (settings.mode === "pregnant" && settings.pregnancyStart) {
+    glowTone = "calm";
     const progress = pregnancyProgress(settings.pregnancyStart, today);
-    return `${todayHeader}<div class="hero pregnant">${ringHtml({ headline: `Week ${progress.week}`, small: `Day ${progress.dayOfWeek + 1} · Trimester ${progress.trimester}`, progress: progress.progress, id: "ring-progress" })}
-      <div class="summary">Due ${prettyDate(progress.dueDate, { month: "long", day: "numeric", year: "numeric" })} · ${Math.max(280 - progress.daysPregnant, 0)} days to go</div></div>
-      <div class="week">${weekHtml}</div><button class="btn" data-log-date="${today}">Log today</button>
-      <p class="muted" style="margin:16px 4px">Dates are estimated from your last period. Confirm with your doctor.</p>`;
+    return `${todayHeader}<div class="hero pregnant">${ringHtml({ label: "Week", big: progress.week, small: `Day ${progress.dayOfWeek + 1} · Trimester ${progress.trimester}`, progress: progress.progress })}
+      ${statusPill(`Due ${prettyDate(progress.dueDate, { month: "short", day: "numeric" })} · ${Math.max(280 - progress.daysPregnant, 0)} days to go`, "calm")}</div>
+      <div class="card week">${weekHtml}</div>${logButton}
+      <p class="muted footnote">Dates are estimated from your last period. Confirm with your doctor.</p>`;
   }
 
   const periodToday = Boolean(manualDays[today]?.period);
+  const positiveToday = manualDays[today]?.lhTest === "positive";
   const wording = describeStatus(status, settings.mode);
   const cycleLength = status.prediction ? Math.round(status.prediction.meanLength) : 28;
   const progress = status.cycleDay ? Math.min(status.cycleDay / cycleLength, 1) : 0;
   const prediction = status.prediction;
   const phase = describePhase(status, days, today);
   const alerts = buildAlerts({ days, today, status, mode: settings.mode, isFertileDate: (date) => marksFor(date).fertile });
+  glowTone = status.color;
   const details = prediction ? [
     `Next period around ${shortDate(prediction.nextPeriodStart)}`,
     `Predicted fertile window ${shortDate(prediction.fertileStart)} to ${shortDate(prediction.fertileEnd)}`,
     `Average cycle ${prediction.meanLength.toFixed(1)} days (±${prediction.spread})`,
     `Luteal phase about ${Math.round(prediction.lutealDays)} days`,
   ] : ["Log at least one full cycle to see predictions."];
+  const daysToPeriod = prediction ? daysBetween(today, prediction.nextPeriodStart) : null;
 
   return `${todayHeader}
     <div class="hero ${status.color}">
-      ${ringHtml({ headline: wording.headline, small: status.cycleDay ? `Cycle day ${status.cycleDay}` : "No cycle yet", progress, id: "ring-progress" })}
+      ${ringHtml({ label: status.cycleDay ? "Cycle day" : "", big: status.cycleDay || "Start", small: status.cycleDay ? `of about ${cycleLength}` : "Log a period", progress })}
+      ${statusPill(wording.headline, status.color)}
       ${wording.subline ? `<div class="summary">${escapeHtml(wording.subline)}</div>` : ""}
     </div>
-    ${phase ? `<div class="phase"><b>${phase.name}</b> · ${phase.hint}</div>` : ""}
+    ${phase ? `<div class="phase"><b>${phase.name}</b><span>${phase.hint}</span></div>` : ""}
     ${wording.warning ? `<div class="warning">${wording.warning}</div>` : ""}
     ${alertsHtml(alerts)}
-    <div class="week">${weekHtml}</div>
-    <div class="chips" style="margin:8px 0 16px">
-      <button class="chip period ${periodToday ? "on" : ""}" id="quick-period">${periodToday ? "Period today ✓" : "Period started"}</button>
-      <button class="chip ${manualDays[today]?.lhTest === "positive" ? "on" : ""}" id="quick-lh">Positive test</button></div>
-    <button class="btn" data-log-date="${today}">Log today</button>
+    <div class="card week">${weekHtml}</div>
+    <div class="quick">
+      <button class="tile period ${periodToday ? "on" : ""}" id="quick-period"><span class="tile-icon">${icon("drop")}</span><span class="tile-text"><b>Period</b><small>${periodToday ? "Logged today ✓" : "Started today?"}</small></span></button>
+      <button class="tile lh ${positiveToday ? "on" : ""}" id="quick-lh"><span class="tile-icon">${icon("test")}</span><span class="tile-text"><b>LH test</b><small>${positiveToday ? "Positive ✓" : "Positive today?"}</small></span></button>
+    </div>
+    ${logButton}
+    ${daysToPeriod !== null && daysToPeriod >= 0 ? `<div class="countdown"><span>Next period</span><b>${daysToPeriod === 0 ? "Today" : daysToPeriod === 1 ? "Tomorrow" : `in ${daysToPeriod} days`}</b></div>` : ""}
     <h2>Details</h2>
     <details><summary>Why ${status.color === "green" ? "green" : "red"}?</summary><ul>${status.reasons.map((reason) => `<li>${escapeHtml(reason)}</li>`).join("")}</ul></details>
     <details><summary>Cycle forecast</summary><ul>${details.map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul></details>`;
@@ -219,7 +253,7 @@ function renderCalendar() {
     <div class="month-swipe ${monthSlide}"><div class="grid">${["S", "M", "T", "W", "T", "F", "S"].map((letter) => `<div class="dow">${letter}</div>`).join("")}${cells.join("")}</div></div>
     <div class="legend"><span><i style="background:var(--period)"></i>Period</span><span><i style="background:color-mix(in srgb,var(--bad) 40%,transparent)"></i>Fertile</span><span><i style="background:var(--good)"></i>Ovulation</span><span><i style="border:2px dashed var(--period)"></i>Predicted</span></div>
     <div class="card"><div class="day-card-top"><h3>${prettyDate(calendarSelected, { weekday: "long", month: "long", day: "numeric" })}</h3><button class="chip on" data-log-date="${calendarSelected}">${Object.keys(entry).length ? "Edit" : "Log"}</button></div>
-      <div class="chips">${tags.length ? tags.map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("") : '<span class="muted">Nothing logged.</span>'}</div>
+      <div class="chips">${tags.length ? tags.map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("") : Object.keys(entry).length ? "" : '<span class="muted">Nothing logged.</span>'}</div>
       ${typeof entry.temp === "number" ? `<p class="muted">Temperature ${entry.temp.toFixed(2)}${entry.badNight ? " (ignored)" : ""}</p>` : ""}
       ${entry.symptoms?.length ? `<p class="muted">${entry.symptoms.map(escapeHtml).join(", ")}</p>` : ""}${entry.notes ? `<p>${escapeHtml(entry.notes)}</p>` : ""}</div>
     ${recentDates.length ? `<h2>Recent entries <span class="hint">swipe left to delete</span></h2>${recentDates.map((date) => `<div class="swipe-wrap"><button class="swipe-delete" data-delete-date="${date}">Delete</button><button class="row swipe-item" data-log-date="${date}"><div class="grow">${prettyDate(date, { weekday: "short", month: "short", day: "numeric" })}</div><div class="value">${escapeHtml(recentLabel(manualDays[date]))}</div></button></div>`).join("")}` : ""}`;
@@ -233,7 +267,9 @@ function renderInsights() {
   const audit = safetyAudit(days, today);
   const { current, finished } = buildCycles(days, today);
   const history = cycleLengthHistory(days, today);
-  const stat = (value, label) => `<div class="stat"><b>${value}</b><span>${label}</span></div>`;
+  const STAT_COLORS = ["var(--accent)", "var(--good)", "var(--period)", "var(--warn)", "var(--accent)", "var(--good)"];
+  let statIndex = 0;
+  const stat = (value, label) => `<div class="stat" style="--c:${STAT_COLORS[statIndex++ % STAT_COLORS.length]}"><b>${value}</b><span>${label}</span></div>`;
   const number = (value) => (value === null ? "–" : value.toFixed(1));
 
   const statsHtml = insights ? `<div class="stats">
@@ -274,9 +310,11 @@ function temperatureChart(days, cycle, previousCycle, today) {
   const coverline = ovulation ? `<line x1="${pad}" x2="${width - pad}" y1="${y(ovulation.coverline)}" y2="${y(ovulation.coverline)}" stroke="var(--good)" stroke-dasharray="4"/>` : "";
   const ovulationX = ovulation ? x(daysBetween(cycle.start, ovulation.ovulationDate)) : 0;
   const ovulationMark = ovulation ? `<line x1="${ovulationX}" x2="${ovulationX}" y1="${pad}" y2="${height - pad}" stroke="var(--good)"/>` : "";
-  return `<svg class="chart" viewBox="0 0 ${width} ${height}">${coverline}${ovulationMark}
+  const kept = points.filter((point) => !point.ignored);
+  const area = kept.length > 1 ? `<polygon fill="url(#temp-fill)" points="${x(kept[0].offset)},${height - pad} ${path(kept)} ${x(kept[kept.length - 1].offset)},${height - pad}"/>` : "";
+  return `<svg class="chart" viewBox="0 0 ${width} ${height}"><defs><linearGradient id="temp-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--accent)" stop-opacity=".35"/><stop offset="1" stop-color="var(--accent)" stop-opacity="0"/></linearGradient></defs>${area}${coverline}${ovulationMark}
     ${ghost.length ? `<polyline fill="none" stroke="var(--muted)" stroke-opacity=".45" stroke-width="2" points="${path(ghost)}"/>` : ""}
-    <polyline fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linejoin="round" points="${path(points.filter((point) => !point.ignored))}"/>${dots}
+    <polyline class="draw" pathLength="1" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" points="${path(kept)}"/>${dots}
     <text x="${pad}" y="${height - 8}">Day 1</text><text x="${width - pad}" y="${height - 8}" text-anchor="end">Day ${totalDays}</text></svg>
     <p class="muted">${ovulation ? `Ovulation confirmed ${shortDate(ovulation.ovulationDate)} (green line).` : "No temperature shift confirmed yet."}${ghost.length ? " Faint line is your last cycle." : ""} Grey dots are ignored nights.</p>`;
 }
@@ -285,27 +323,32 @@ function lengthChart(history) {
   const recent = history.slice(-12);
   const width = 320, height = 150, gap = 6;
   const maxLength = Math.max(...recent.map((cycle) => cycle.length), 35);
-  const barWidth = (width - gap * (recent.length + 1)) / recent.length;
+  const barWidth = Math.min((width - gap * (recent.length + 1)) / recent.length, 34);
+  const leftEdge = (width - (barWidth * recent.length + gap * (recent.length - 1))) / 2;
   const bars = recent.map((cycle, index) => {
     const barHeight = (cycle.length / maxLength) * (height - 34);
-    const barX = gap + index * (barWidth + gap);
-    return `<rect x="${barX}" y="${height - 18 - barHeight}" width="${barWidth}" height="${barHeight}" fill="var(--accent)" rx="5"/><text x="${barX + barWidth / 2}" y="${height - 5}" text-anchor="middle">${cycle.length}</text>`;
+    const barX = leftEdge + index * (barWidth + gap);
+    return `<rect x="${barX}" y="${height - 18 - barHeight}" width="${barWidth}" height="${barHeight}" fill="var(--accent)" rx="5" class="bar" style="animation-delay:${index * 0.04}s"/><text x="${barX + barWidth / 2}" y="${height - 5}" text-anchor="middle">${cycle.length}</text>`;
   }).join("");
   return `<svg class="chart" viewBox="0 0 ${width} ${height}">${bars}</svg>`;
 }
 
+// "20261219153909" -> "Dec 19, 15:39", the time this version was published.
+const versionLabel = (version) => /^\d{12}/.test(version)
+  ? `${shortDate(`${version.slice(0, 4)}-${version.slice(4, 6)}-${version.slice(6, 8)}`)}, ${version.slice(8, 10)}:${version.slice(10, 12)}` : `v${version}`;
+
 function renderSettings() {
   const ouraNights = Object.keys(ouraDays).length;
-  const row = (id, iconName, label, value = "") => `<button class="row" id="${id}"><div class="icon">${icon(iconName)}</div><div class="grow">${label}</div><div class="value">${value}</div></button>`;
+  const row = (id, iconName, label, value = "") => `<button class="row" id="${id}"><div class="icon">${icon(iconName)}</div><div class="grow">${label}</div><div class="value">${value}</div><span class="chevron">›</span></button>`;
   return `${header("Settings")}
     <h2>Look</h2>
     <div class="swatches">${THEMES.map(([id, label, color]) => `<button class="swatch ${settings.theme === id ? "on" : ""}" data-theme-choice="${id}"><span style="background:${color}"></span>${label}</button>`).join("")}</div>
-    <h2>Cycle</h2>${row("open-mode", "heart", "Purpose", MODE_LABELS[settings.mode])}
-    <h2>Connections</h2>${row("open-oura", "ring", "Oura ring", ouraNights ? `${ouraNights} nights` : "Not connected")}${row("open-partner", "share", "Partner view")}
-    <h2>App</h2>${row("update-app", "disk", "Update app", loadedVersion ? `v${loadedVersion}` : "")}
-    <h2>Data</h2>${row("open-report", "report", "Doctor report")}${row("data-export", "disk", "Export backup")}
-    <label class="row"><div class="icon">${icon("disk")}</div><div class="grow">Import backup</div><input type="file" id="data-import" accept="application/json" hidden></label>
-    <p class="muted" style="margin:16px 4px">Everything is stored only on this phone. Natural is not a medical device and is not clinically proven.</p>`;
+    <h2>Cycle</h2><div class="group">${row("open-mode", "heart", "Purpose", MODE_LABELS[settings.mode])}</div>
+    <h2>Connections</h2><div class="group">${row("open-oura", "ring", "Oura ring", ouraNights ? `${ouraNights} nights` : "Not connected")}${row("open-partner", "share", "Partner view")}</div>
+    <h2>Data</h2><div class="group">${row("open-report", "report", "Doctor report")}${row("data-export", "disk", "Export backup")}
+    <label class="row"><div class="icon">${icon("disk")}</div><div class="grow">Import backup</div><input type="file" id="data-import" accept="application/json" hidden></label></div>
+    <h2>App</h2><div class="group">${row("update-app", "disk", "Update app", loadedVersion ? versionLabel(loadedVersion) : "")}</div>
+    <p class="muted footnote">Everything is stored only on this phone. Natural is not a medical device and is not clinically proven.</p>`;
 }
 
 // ---- Side menu ----
@@ -327,26 +370,27 @@ function closeDrawer() { document.body.classList.remove("drawer-open"); }
 
 // ---- Sheets ----
 
-// A sheet has a fixed top bar (handle, title, close or action button) and a body that scrolls on its own.
-// It closes by tapping the dimmed area, the close button, or dragging the top bar down.
+// A sheet has a fixed top bar (handle, title, action and close buttons) and a body that scrolls on its own.
+// It closes by tapping the dimmed area, the close button, or dragging the top bar down. Nothing else closes it.
 function openSheet(html, bind, action) {
   closeSheet();
   const titleMatch = html.match(/^\s*<h3>([\s\S]*?)<\/h3>/);
   const body = titleMatch ? html.slice(titleMatch[0].length) : html;
   const holder = document.createElement("div");
   holder.id = "sheet-holder";
-  holder.innerHTML = `<div class="backdrop"></div><div class="sheet">
+  holder.innerHTML = `<div class="backdrop"></div><div class="sheet" role="dialog" aria-modal="true">
     <div class="sheet-bar"><div class="handle"></div><div class="bar-row"><div class="bar-title">${titleMatch ? titleMatch[1] : ""}</div>
-      ${action ? `<button class="bar-action" id="sheet-action">${action}</button>` : '<button class="bar-close" id="sheet-close" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg></button>'}</div></div>
+      ${action ? `<button class="bar-action" id="sheet-action">${action}</button>` : ""}<button class="bar-close" id="sheet-close" aria-label="Close">${icon("close")}</button></div></div>
     <div class="sheet-body">${body}</div></div>`;
   document.body.appendChild(holder);
+  document.body.classList.add("sheet-open");
   holder.querySelector(".backdrop").addEventListener("click", closeSheet);
-  holder.querySelector("#sheet-close")?.addEventListener("click", closeSheet);
+  holder.querySelector("#sheet-close").addEventListener("click", closeSheet);
   enhanceInputs(holder);
   bind?.(holder.querySelector(".sheet"));
 }
 
-function closeSheet() { document.getElementById("sheet-holder")?.remove(); }
+function closeSheet() { const holder = document.getElementById("sheet-holder"); if (holder) dismissSheet(holder); }
 
 function openLogSheet(date) {
   const entry = manualDays[date] || {};
@@ -394,6 +438,7 @@ function openLogSheet(date) {
         notes: sheet.querySelector("#log-notes").value.trim() || undefined,
       }));
       save("days", manualDays);
+      haptic();
       closeSheet();
       render();
       toast("Saved");
@@ -481,7 +526,8 @@ function partnerLinkFor(status) {
 function renderPartnerView(snapshot) {
   const wording = describeStatus({ color: snapshot.color, fertility: snapshot.fertility }, snapshot.mode);
   return `<div class="header"><div class="titles"><h1>Natural</h1></div></div><div class="hero ${snapshot.color === "green" ? "green" : "red"}">
-    ${ringHtml({ headline: wording.headline, small: `As of ${snapshot.date}`, progress: 1, id: "ring-progress" })}</div>
+    ${ringHtml({ label: "Partner view", big: snapshot.color === "green" ? "🌿" : "❤️", small: `As of ${shortDate(snapshot.date)}`, progress: 1 })}
+    ${statusPill(wording.headline, snapshot.color === "green" ? "green" : "red")}</div>
     <p class="muted" style="text-align:center">${escapeHtml(wording.warning)}</p>`;
 }
 
@@ -493,19 +539,42 @@ function render() {
   if (partnerHash) {
     document.querySelector("nav").hidden = true;
     try { app.innerHTML = renderPartnerView(JSON.parse(atob(partnerHash))); } catch { app.textContent = "Invalid partner link."; }
-    animateRing();
+    animateRing(true);
     return;
   }
+  glowTone = "";
   app.innerHTML = { today: renderToday, calendar: renderCalendar, insights: renderInsights, settings: renderSettings }[currentTab]();
-  document.querySelectorAll("nav button").forEach((button) => button.classList.toggle("active", button.dataset.tab === currentTab));
+  document.body.dataset.glow = glowTone;
+  const tabs = [...document.querySelectorAll("nav button")];
+  tabs.forEach((button) => button.classList.toggle("active", button.dataset.tab === currentTab));
+  document.querySelector("nav").style.setProperty("--tab-index", tabs.findIndex((button) => button.dataset.tab === currentTab));
+  app.classList.toggle("entering", enteringTab);
   monthSlide = "";
   bindHandlers();
-  animateRing();
+  animateRing(enteringTab);
+  enteringTab = false;
 }
 
-function animateRing() {
+// On a fresh tab the ring sweeps in and the number counts up; on later redraws they just show the new value.
+function animateRing(fromZero) {
   const ring = document.getElementById("ring-progress");
-  if (ring) requestAnimationFrame(() => requestAnimationFrame(() => ring.setAttribute("stroke-dashoffset", ring.dataset.target)));
+  if (!ring) return;
+  const counter = document.querySelector("[data-count]");
+  if (!fromZero || matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    ring.style.transition = "none";
+    ring.setAttribute("stroke-dashoffset", ring.dataset.target);
+    return;
+  }
+  requestAnimationFrame(() => requestAnimationFrame(() => ring.setAttribute("stroke-dashoffset", ring.dataset.target)));
+  if (!counter) return;
+  const target = Number(counter.dataset.count), started = performance.now(), duration = 1100;
+  const step = (now) => {
+    const t = Math.min((now - started) / duration, 1);
+    counter.textContent = Math.round(target * (1 - Math.pow(1 - t, 3)));
+    if (t < 1) requestAnimationFrame(step);
+  };
+  counter.textContent = "0";
+  requestAnimationFrame(step);
 }
 
 function changeMonth(direction) {
@@ -627,10 +696,14 @@ async function importData(event) {
   toast("Backup imported");
 }
 
-function goTo(tab) { currentTab = tab; closeSheet(); closeDrawer(); render(); window.scrollTo(0, 0); }
+function goTo(tab) {
+  if (tab === currentTab) { window.scrollTo({ top: 0, behavior: "smooth" }); closeDrawer(); return; }
+  currentTab = tab; enteringTab = true; closeSheet(); closeDrawer(); render(); window.scrollTo(0, 0);
+}
 
 document.querySelectorAll("nav button").forEach((button) => {
   button.innerHTML = `${icon(button.dataset.tab)}<span>${capitalize(button.dataset.tab)}</span>`;
+  button.setAttribute("aria-label", capitalize(button.dataset.tab));
   button.addEventListener("click", () => { lightTouch(); goTo(button.dataset.tab); });
 });
 document.getElementById("drawer").addEventListener("click", (event) => {

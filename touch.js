@@ -1,16 +1,50 @@
 // Touch behavior borrowed from Finance OS: frozen page behind sheets, pull-down-to-close sheets,
 // swipe-to-reveal rows, pull-to-refresh, edge swipe for the side menu, and keyboard-friendly inputs.
 
-const haptic = () => navigator.vibrate?.(8);
+// A light tap you can feel. Android has navigator.vibrate; iPhone (iOS 18+) has no vibrate API, but toggling a
+// native switch control gives the system's own haptic tick, so a hidden switch is clicked instead.
+export function haptic() {
+  if (navigator.vibrate) { navigator.vibrate(8); return; }
+  const label = document.createElement("label");
+  label.ariaHidden = "true";
+  label.style.display = "none";
+  label.dataset.haptic = "1";
+  const input = Object.assign(document.createElement("input"), { type: "checkbox" });
+  input.setAttribute("switch", "");
+  label.appendChild(input);
+  document.head.appendChild(label);
+  label.click();
+  label.remove();
+}
+
+const SHEET_EASE = "cubic-bezier(0.32, 0.72, 0, 1)"; // the curve iOS uses for its own sheets
+
+// Slides a sheet away, fades its backdrop, then removes it. Used by the close button, the backdrop and the drag.
+export function dismissSheet(holder) {
+  if (!holder || holder.dataset.closing) return;
+  holder.dataset.closing = "1";
+  holder.id = "sheet-closing"; // the app now treats the sheet as closed, so a new one can open straight away
+  document.body.classList.remove("sheet-open");
+  if (document.activeElement?.matches("input, textarea")) document.activeElement.blur();
+  const sheet = holder.querySelector(".sheet");
+  const backdrop = holder.querySelector(".backdrop");
+  sheet.style.transition = `transform .32s ${SHEET_EASE}`;
+  sheet.style.transform = "translateY(105%)";
+  backdrop.style.transition = "opacity .28s ease-out";
+  backdrop.style.opacity = "0";
+  holder.style.pointerEvents = "none";
+  setTimeout(() => holder.remove(), 320);
+}
 
 // ---- Pop-ups: the page behind is pinned in place while a sheet is open ----
 function watchSheets() {
   let frozenScrollY = null;
   new MutationObserver(() => {
-    const isOpen = Boolean(document.getElementById("sheet-holder"));
+    const isOpen = Boolean(document.getElementById("sheet-holder") || document.getElementById("sheet-closing"));
     if (isOpen && frozenScrollY === null) {
       frozenScrollY = window.scrollY;
       Object.assign(document.body.style, { position: "fixed", top: `-${frozenScrollY}px`, left: "0", right: "0" });
+      document.documentElement.style.setProperty("--frozen-y", `${frozenScrollY}px`);
     } else if (!isOpen && frozenScrollY !== null) {
       Object.assign(document.body.style, { position: "", top: "", left: "", right: "" });
       window.scrollTo(0, frozenScrollY);
@@ -25,42 +59,46 @@ function watchSheets() {
 }
 
 // ---- Close a sheet by dragging its top bar down (the content itself only ever scrolls) ----
+// The sheet follows the finger 1:1, resists being pulled up, the backdrop fades as it goes, and a quick flick closes it.
 function watchSheetDrag() {
   let drag = null;
   document.addEventListener("touchstart", (event) => {
-    const bar = event.target.closest(".sheet-bar");
+    const bar = event.target.closest("#sheet-holder .sheet-bar");
     if (!bar || event.touches.length !== 1 || event.target.closest("button")) return;
     const sheet = bar.closest(".sheet");
     const touch = event.touches[0];
-    drag = { sheet, holder: sheet.parentElement, startY: touch.clientY, lastY: touch.clientY, lastTime: Date.now(), speed: 0, offset: 0 };
+    drag = { sheet, holder: sheet.parentElement, backdrop: sheet.parentElement.querySelector(".backdrop"), height: sheet.offsetHeight,
+      startY: touch.clientY, lastY: touch.clientY, lastTime: performance.now(), speed: 0, offset: 0, armed: false };
     sheet.style.transition = "none";
+    drag.backdrop.style.transition = "none";
   }, { passive: true });
 
   document.addEventListener("touchmove", (event) => {
     if (!drag) return;
+    event.preventDefault();
     const y = event.touches[0].clientY;
-    const now = Date.now();
-    drag.speed = (y - drag.lastY) / Math.max(1, now - drag.lastTime);
+    const now = performance.now();
+    const instant = (y - drag.lastY) / Math.max(1, now - drag.lastTime);
+    drag.speed = drag.speed * 0.4 + instant * 0.6; // smoothed so one jittery frame doesn't decide the flick
     drag.lastY = y;
     drag.lastTime = now;
-    drag.offset = Math.max(0, y - drag.startY);
+    const pulled = y - drag.startY;
+    drag.offset = pulled >= 0 ? pulled : -Math.sqrt(-pulled) * 2.5; // rubber band upward
     drag.sheet.style.transform = `translateY(${drag.offset}px)`;
-    event.preventDefault();
+    drag.backdrop.style.opacity = String(1 - Math.max(0, drag.offset) / drag.height * 0.9);
+    const armed = drag.offset > Math.min(140, drag.height * 0.3);
+    if (armed !== drag.armed) { drag.armed = armed; if (armed) haptic(); }
   }, { passive: false });
 
   const letGo = () => {
     if (!drag) return;
-    const { sheet, holder, offset, speed } = drag;
+    const { sheet, holder, backdrop, offset, speed, armed } = drag;
     drag = null;
-    sheet.style.transition = "transform .2s ease-out";
-    if (offset > 90 || (offset > 30 && speed > 0.5)) {
-      sheet.style.transform = "translateY(100%)";
-      holder.style.transition = "opacity .2s";
-      holder.style.opacity = "0";
-      setTimeout(() => holder.remove(), 190);
-    } else {
-      sheet.style.transform = "";
-    }
+    if (armed || (offset > 24 && speed > 0.45)) return dismissSheet(holder);
+    sheet.style.transition = `transform .45s ${SHEET_EASE}`;
+    backdrop.style.transition = "opacity .3s";
+    sheet.style.transform = "";
+    backdrop.style.opacity = "";
   };
   document.addEventListener("touchend", letGo);
   document.addEventListener("touchcancel", letGo);
@@ -68,8 +106,12 @@ function watchSheetDrag() {
 
 // After a drag, the lifted finger must not also "tap" whatever is underneath.
 function swallowNextClick() {
-  const block = (event) => { event.stopPropagation(); event.preventDefault(); };
-  document.addEventListener("click", block, { capture: true, once: true });
+  const block = (event) => {
+    if (event.target.closest?.("[data-haptic]")) return; // the haptic switch's own click is not a tap
+    event.stopPropagation(); event.preventDefault();
+    document.removeEventListener("click", block, { capture: true });
+  };
+  document.addEventListener("click", block, { capture: true });
   setTimeout(() => document.removeEventListener("click", block, { capture: true }), 350);
 }
 
