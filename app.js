@@ -1,7 +1,9 @@
-import { dailyStatus, buildCycles, cycleLengthHistory, addDays, daysBetween } from "./algorithm.js";
+import { dailyStatus, buildCycles, cycleLengthHistory, findCycleStarts, addDays, daysBetween } from "./algorithm.js";
+import { buildAlerts, cycleInsights, forecastAccuracy, pregnancyProgress, safetyAudit, toCsv } from "./insights.js";
+import { enhanceInputs, initTouch } from "./touch.js";
 
 const SYMPTOMS = ["Cramps", "Headache", "Bloating", "Mood swings", "Tender breasts", "Spotting", "Sick", "Alcohol", "Poor sleep"];
-const MODE_LABELS = { tracking: "Tracking", conceive: "Trying to conceive", birth_control: "Birth control" };
+const MODE_LABELS = { tracking: "Tracking", conceive: "Trying to conceive", birth_control: "Birth control", pregnant: "Pregnant" };
 const THEMES = [
   ["auto", "Auto", "linear-gradient(135deg,#0d0e11 50%,#f2f3f7 50%)"], ["dusk", "Dusk", "#1a1c21"], ["daylight", "Daylight", "#ffffff"],
   ["parchment", "Parchment", "#f3e9d7"], ["bright", "Bright", "#1cb0f6"], ["blush", "Blush", "#f5c9c3"],
@@ -9,15 +11,14 @@ const THEMES = [
 const ICONS = {
   today: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z M12 7v5l3 2",
   calendar: "M4 6h16v14H4z M4 10h16 M8 3v5 M16 3v5",
-  charts: "M4 20V10 M10 20V4 M16 20v-8 M22 20H2",
+  insights: "M4 20V10 M10 20V4 M16 20v-8 M22 20H2",
   settings: "M4 6h10 M18 6h2 M4 12h4 M12 12h8 M4 18h12 M20 18h0 M16 4v4 M10 10v4 M18 16v4",
-  drop: "M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z",
-  test: "M9 3h6v6l4 9a2 2 0 0 1-2 3H7a2 2 0 0 1-2-3l4-9z",
-  brush: "M12 3a9 9 0 1 0 0 18c1.5 0 2-1 1.5-2s0-2 1.5-2h2a3 3 0 0 0 3-3 9 9 0 0 0-8-11z",
   heart: "M12 20s-8-5-8-11a4.5 4.5 0 0 1 8-2.5A4.5 4.5 0 0 1 20 9c0 6-8 11-8 11z",
   ring: "M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16z M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z",
   share: "M4 12v7h16v-7 M12 3v12 M8 7l4-4 4 4",
   disk: "M5 3h12l2 2v16H5z M8 3v6h8V3 M8 21v-7h8v7",
+  menu: "M4 7h16 M4 12h16 M4 17h16",
+  report: "M6 3h9l4 4v14H6z M14 3v5h5 M9 13h6 M9 17h6",
 };
 const icon = (name) => `<svg viewBox="0 0 24 24"><path d="${ICONS[name]}"/></svg>`;
 
@@ -26,9 +27,11 @@ const save = (key, value) => localStorage.setItem(`natural.${key}`, JSON.stringi
 
 let manualDays = load("days", {});
 let ouraDays = load("oura", {});
-let settings = { mode: "tracking", theme: "auto", workerUrl: "", appSecret: "", ...load("settings", {}) };
+let settings = { mode: "tracking", theme: "auto", workerUrl: "", appSecret: "", pregnancyStart: "", ...load("settings", {}) };
 let currentTab = "today";
 let calendarMonth = todayIso().slice(0, 7);
+let calendarSelected = todayIso();
+let monthSlide = "";
 
 function todayIso() {
   const now = new Date();
@@ -37,6 +40,8 @@ function todayIso() {
 
 const escapeHtml = (text) => String(text ?? "").replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
 const prettyDate = (iso, options) => new Date(`${iso}T12:00:00`).toLocaleDateString(undefined, options);
+const shortDate = (iso) => prettyDate(iso, { month: "short", day: "numeric" });
+const capitalize = (text) => text[0].toUpperCase() + text.slice(1);
 const lightTouch = () => navigator.vibrate?.(8);
 
 // Manual entries win over Oura for the same day.
@@ -52,9 +57,20 @@ function mergedDays() {
 
 function applyTheme() {
   const prefersLight = matchMedia("(prefers-color-scheme: light)").matches;
-  const shown = settings.theme === "auto" ? (prefersLight ? "daylight" : "dusk") : settings.theme;
-  document.documentElement.dataset.theme = shown;
+  document.documentElement.dataset.theme = settings.theme === "auto" ? (prefersLight ? "daylight" : "dusk") : settings.theme;
   document.querySelector('meta[name="theme-color"]').content = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
+}
+
+// ---- Toast with optional Undo ----
+
+let toastTimer;
+function toast(message, undo) {
+  const element = document.getElementById("toast");
+  element.innerHTML = `<span>${escapeHtml(message)}</span>${undo ? '<button id="toast-undo">Undo</button>' : ""}`;
+  element.classList.add("show");
+  element.querySelector("#toast-undo")?.addEventListener("click", () => { undo(); element.classList.remove("show"); });
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => element.classList.remove("show"), undo ? 5000 : 2200);
 }
 
 // ---- Wording per purpose ----
@@ -69,6 +85,15 @@ function describeStatus(status, mode) {
     return { headline, subline: status.fertility === "peak" ? "Best days to try" : "", warning: "" };
   }
   return { headline: isGreen ? "Not fertile" : "Fertile or unsure", subline: "", warning: "" };
+}
+
+// Where you are in the cycle, in plain words.
+function describePhase(status, days, today) {
+  if (!status.cycleDay) return null;
+  if (days[today]?.period || status.cycleDay <= 3) return { name: "Period", hint: "Rest, warmth and iron-rich food can help." };
+  if (status.ovulation && daysBetween(status.ovulation.ovulationDate, today) >= 0) return { name: "Luteal phase", hint: "Temperature stays raised until your next period." };
+  if (status.fertility === "peak" || status.fertility === "high") return { name: "Fertile window", hint: "Ovulation is close." };
+  return { name: "Follicular phase", hint: "Energy usually rises as ovulation approaches." };
 }
 
 // ---- What each date looks like (period, fertile window, ovulation) ----
@@ -94,9 +119,22 @@ function buildDayMarks(days, today, status) {
     ovulation: ovulationDates.has(date),
     fertile: fertileDates.has(date),
     predictedPeriod: predictedPeriodDates.has(date) && !days[date]?.period && date >= today,
-    logged: Boolean(days[date] && (days[date].temp !== undefined || days[date].symptoms?.length || days[date].notes || days[date].lhTest)),
+    logged: Boolean(days[date] && (days[date].temp !== undefined || days[date].symptoms?.length || days[date].notes || days[date].lhTest || days[date].sex || days[date].pregnancyTest)),
   });
 }
+
+// ---- Shared pieces ----
+
+const header = (title, subtitle = "") => `<div class="header"><button class="icon-button" id="open-drawer" aria-label="Menu">${icon("menu")}</button><div class="titles"><h1>${title}</h1>${subtitle ? `<div class="muted">${subtitle}</div>` : ""}</div></div>`;
+
+function ringHtml({ headline, small, progress, id }) {
+  const circumference = 2 * Math.PI * 100;
+  return `<div class="ring"><svg viewBox="0 0 232 232"><circle class="track" cx="116" cy="116" r="100" fill="none" stroke-width="14"/>
+    <circle class="progress" id="${id}" cx="116" cy="116" r="100" fill="none" stroke-width="14" stroke-dasharray="${circumference}" stroke-dashoffset="${circumference}" data-target="${circumference * (1 - progress)}"/></svg>
+    <div class="center"><div class="big">${escapeHtml(headline)}</div><div class="small">${escapeHtml(small)}</div></div></div>`;
+}
+
+const alertsHtml = (alerts) => alerts.map((alert) => `<div class="alert ${alert.tone}">${escapeHtml(alert.text)}${alert.action ? '<button class="alert-action" data-alert-action="pregnancy">Switch to pregnancy mode</button>' : ""}</div>`).join("");
 
 // ---- Views ----
 
@@ -104,44 +142,49 @@ function renderToday() {
   const days = mergedDays();
   const today = todayIso();
   const status = dailyStatus(days, today);
-  const wording = describeStatus(status, settings.mode);
   const marksFor = buildDayMarks(days, today, status);
-  const cycleLength = status.prediction ? Math.round(status.prediction.meanLength) : 28;
-  const progress = status.cycleDay ? Math.min(status.cycleDay / cycleLength, 1) : 0;
-  const circumference = 2 * Math.PI * 100;
-  const periodToday = Boolean(manualDays[today]?.period);
-  const prediction = status.prediction;
+  const todayHeader = header(prettyDate(today, { weekday: "long" }), prettyDate(today, { month: "long", day: "numeric" }));
 
-  const weekDates = Array.from({ length: 7 }, (_, index) => addDays(today, index - 5));
-  const weekHtml = weekDates.map((date) => {
+  const weekHtml = Array.from({ length: 7 }, (_, index) => addDays(today, index - 5)).map((date) => {
     const marks = marksFor(date);
     const classes = ["day", date === today && "today", date > today && "future", marks.period && "period", marks.ovulation && "ovulation", marks.fertile && !marks.period && !marks.ovulation && "fertile"].filter(Boolean).join(" ");
     return `<button class="${classes}" data-log-date="${date}"><span>${prettyDate(date, { weekday: "narrow" })}</span><span class="dot">${Number(date.slice(8))}</span></button>`;
   }).join("");
 
+  if (settings.mode === "pregnant" && settings.pregnancyStart) {
+    const progress = pregnancyProgress(settings.pregnancyStart, today);
+    return `${todayHeader}<div class="hero pregnant">${ringHtml({ headline: `Week ${progress.week}`, small: `Day ${progress.dayOfWeek + 1} · Trimester ${progress.trimester}`, progress: progress.progress, id: "ring-progress" })}
+      <div class="summary">Due ${prettyDate(progress.dueDate, { month: "long", day: "numeric", year: "numeric" })} · ${Math.max(280 - progress.daysPregnant, 0)} days to go</div></div>
+      <div class="week">${weekHtml}</div><button class="btn" data-log-date="${today}">Log today</button>
+      <p class="muted" style="margin:16px 4px">Dates are estimated from your last period. Confirm with your doctor.</p>`;
+  }
+
+  const periodToday = Boolean(manualDays[today]?.period);
+  const wording = describeStatus(status, settings.mode);
+  const cycleLength = status.prediction ? Math.round(status.prediction.meanLength) : 28;
+  const progress = status.cycleDay ? Math.min(status.cycleDay / cycleLength, 1) : 0;
+  const prediction = status.prediction;
+  const phase = describePhase(status, days, today);
+  const alerts = buildAlerts({ days, today, status, mode: settings.mode, isFertileDate: (date) => marksFor(date).fertile });
   const details = prediction ? [
-    `Next period around ${prettyDate(prediction.nextPeriodStart, { month: "short", day: "numeric" })}`,
-    `Predicted fertile window ${prettyDate(prediction.fertileStart, { month: "short", day: "numeric" })} to ${prettyDate(prediction.fertileEnd, { month: "short", day: "numeric" })}`,
+    `Next period around ${shortDate(prediction.nextPeriodStart)}`,
+    `Predicted fertile window ${shortDate(prediction.fertileStart)} to ${shortDate(prediction.fertileEnd)}`,
     `Average cycle ${prediction.meanLength.toFixed(1)} days (±${prediction.spread})`,
     `Luteal phase about ${Math.round(prediction.lutealDays)} days`,
   ] : ["Log at least one full cycle to see predictions."];
 
-  return `
-    <div class="header"><div><h1>${prettyDate(today, { weekday: "long" })}</h1><div class="muted">${prettyDate(today, { month: "long", day: "numeric" })}</div></div></div>
+  return `${todayHeader}
     <div class="hero ${status.color}">
-      <div class="ring">
-        <svg viewBox="0 0 232 232"><circle class="track" cx="116" cy="116" r="100" fill="none" stroke-width="14"/>
-          <circle class="progress" id="ring-progress" cx="116" cy="116" r="100" fill="none" stroke-width="14" stroke-dasharray="${circumference}" stroke-dashoffset="${circumference}" data-target="${circumference * (1 - progress)}"/></svg>
-        <div class="center"><div class="big">${escapeHtml(wording.headline)}</div><div class="small">${status.cycleDay ? `Cycle day ${status.cycleDay}` : "No cycle yet"}</div></div>
-      </div>
+      ${ringHtml({ headline: wording.headline, small: status.cycleDay ? `Cycle day ${status.cycleDay}` : "No cycle yet", progress, id: "ring-progress" })}
       ${wording.subline ? `<div class="summary">${escapeHtml(wording.subline)}</div>` : ""}
     </div>
+    ${phase ? `<div class="phase"><b>${phase.name}</b> · ${phase.hint}</div>` : ""}
     ${wording.warning ? `<div class="warning">${wording.warning}</div>` : ""}
+    ${alertsHtml(alerts)}
     <div class="week">${weekHtml}</div>
     <div class="chips" style="margin:8px 0 16px">
       <button class="chip period ${periodToday ? "on" : ""}" id="quick-period">${periodToday ? "Period today ✓" : "Period started"}</button>
-      <button class="chip ${manualDays[today]?.lhTest === "positive" ? "on" : ""}" id="quick-lh">Positive test</button>
-    </div>
+      <button class="chip ${manualDays[today]?.lhTest === "positive" ? "on" : ""}" id="quick-lh">Positive test</button></div>
     <button class="btn" data-log-date="${today}">Log today</button>
     <h2>Details</h2>
     <details><summary>Why ${status.color === "green" ? "green" : "red"}?</summary><ul>${status.reasons.map((reason) => `<li>${escapeHtml(reason)}</li>`).join("")}</ul></details>
@@ -160,49 +203,82 @@ function renderCalendar() {
   for (let dayNumber = 1; dayNumber <= daysInMonth; dayNumber++) {
     const date = `${calendarMonth}-${String(dayNumber).padStart(2, "0")}`;
     const marks = marksFor(date);
-    const classes = ["cell", date === today && "today", marks.period && "period", marks.ovulation && "ovulation", marks.fertile && !marks.period && !marks.ovulation && "fertile", marks.predictedPeriod && "predicted-period"].filter(Boolean).join(" ");
-    cells.push(`<button class="${classes}" data-log-date="${date}">${dayNumber}${marks.logged ? '<span class="mark"></span>' : ""}</button>`);
+    const classes = ["cell", date === today && "today", date === calendarSelected && "selected", marks.period && "period", marks.ovulation && "ovulation", marks.fertile && !marks.period && !marks.ovulation && "fertile", marks.predictedPeriod && "predicted-period"].filter(Boolean).join(" ");
+    cells.push(`<button class="${classes}" data-select-date="${date}">${dayNumber}${marks.logged ? '<span class="mark"></span>' : ""}</button>`);
   }
-  return `
-    <div class="month-head"><button id="month-prev" aria-label="Previous month">‹</button><h1>${prettyDate(firstOfMonth, { month: "long", year: "numeric" })}</h1><button id="month-next" aria-label="Next month">›</button></div>
-    <div class="grid">${["S", "M", "T", "W", "T", "F", "S"].map((letter) => `<div class="dow">${letter}</div>`).join("")}${cells.join("")}</div>
-    <div class="legend"><span><i style="background:var(--period)"></i>Period</span><span><i style="background:color-mix(in srgb,var(--bad) 40%,transparent)"></i>Fertile window</span><span><i style="background:var(--good)"></i>Ovulation</span><span><i style="border:2px dashed var(--period)"></i>Predicted period</span></div>
-    <p class="muted">Tap a day to log it.</p>`;
+
+  const selectedMarks = marksFor(calendarSelected);
+  const entry = days[calendarSelected] || {};
+  const tags = [selectedMarks.period && "Period", selectedMarks.fertile && "Fertile window", selectedMarks.ovulation && "Ovulation", selectedMarks.predictedPeriod && "Predicted period",
+    entry.lhTest && `${capitalize(entry.lhTest)} ovulation test`, entry.sex && `${capitalize(entry.sex)} sex`, entry.pregnancyTest && `${capitalize(entry.pregnancyTest)} pregnancy test`].filter(Boolean);
+  const recentDates = Object.keys(manualDays).filter((date) => Object.keys(manualDays[date]).length).sort().reverse().slice(0, 6);
+  const recentLabel = (entryForDate) => entryForDate.period ? "Period" : entryForDate.symptoms?.[0] ?? (typeof entryForDate.temp === "number" ? "Temperature" : "Note");
+
+  return `${header(prettyDate(firstOfMonth, { month: "long", year: "numeric" }))}
+    <div class="month-tools"><button class="chip" id="month-prev" aria-label="Previous month">‹</button><button class="chip" id="month-today">Today</button><button class="chip" id="month-next" aria-label="Next month">›</button></div>
+    <div class="month-swipe ${monthSlide}"><div class="grid">${["S", "M", "T", "W", "T", "F", "S"].map((letter) => `<div class="dow">${letter}</div>`).join("")}${cells.join("")}</div></div>
+    <div class="legend"><span><i style="background:var(--period)"></i>Period</span><span><i style="background:color-mix(in srgb,var(--bad) 40%,transparent)"></i>Fertile</span><span><i style="background:var(--good)"></i>Ovulation</span><span><i style="border:2px dashed var(--period)"></i>Predicted</span></div>
+    <div class="card"><div class="day-card-top"><h3>${prettyDate(calendarSelected, { weekday: "long", month: "long", day: "numeric" })}</h3><button class="chip on" data-log-date="${calendarSelected}">${Object.keys(entry).length ? "Edit" : "Log"}</button></div>
+      <div class="chips">${tags.length ? tags.map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("") : '<span class="muted">Nothing logged.</span>'}</div>
+      ${typeof entry.temp === "number" ? `<p class="muted">Temperature ${entry.temp.toFixed(2)}${entry.badNight ? " (ignored)" : ""}</p>` : ""}
+      ${entry.symptoms?.length ? `<p class="muted">${entry.symptoms.map(escapeHtml).join(", ")}</p>` : ""}${entry.notes ? `<p>${escapeHtml(entry.notes)}</p>` : ""}</div>
+    ${recentDates.length ? `<h2>Recent entries <span class="hint">swipe left to delete</span></h2>${recentDates.map((date) => `<div class="swipe-wrap"><button class="swipe-delete" data-delete-date="${date}">Delete</button><button class="row swipe-item" data-log-date="${date}"><div class="grow">${prettyDate(date, { weekday: "short", month: "short", day: "numeric" })}</div><div class="value">${escapeHtml(recentLabel(manualDays[date]))}</div></button></div>`).join("")}` : ""}`;
 }
 
-function renderCharts() {
+function renderInsights() {
   const days = mergedDays();
   const today = todayIso();
-  const { current } = buildCycles(days, today);
+  const insights = cycleInsights(days, today);
+  const accuracy = forecastAccuracy(days, today);
+  const audit = safetyAudit(days, today);
+  const { current, finished } = buildCycles(days, today);
   const history = cycleLengthHistory(days, today);
-  return `
-    <div class="header"><h1>Charts</h1></div>
-    <h2>Temperature this cycle</h2><div class="card">${current ? temperatureChart(days, current, today) : '<p class="muted">Log a period start to begin a cycle.</p>'}</div>
+  const stat = (value, label) => `<div class="stat"><b>${value}</b><span>${label}</span></div>`;
+  const number = (value) => (value === null ? "–" : value.toFixed(1));
+
+  const statsHtml = insights ? `<div class="stats">
+      ${stat(number(insights.averageLength), "Avg cycle (days)")}${stat(insights.regularity, "Regularity")}
+      ${stat(number(insights.averagePeriodLength), "Avg period (days)")}${stat(number(insights.averageLutealDays), "Luteal phase (days)")}
+      ${stat(insights.averageOvulationDay === null ? "–" : `Day ${Math.round(insights.averageOvulationDay)}`, "Usual ovulation")}${stat(insights.ovulationDetectedIn, "Ovulation found")}</div>` : '<div class="card"><p class="muted">Insights appear after your first finished cycle.</p></div>';
+
+  const trustHtml = `${accuracy ? `<div class="card"><h3>Forecast accuracy</h3><p>Cycle-length forecasts were off by <b>${accuracy.averageErrorDays.toFixed(1)} days</b> on average across ${accuracy.cyclesChecked} cycles, each forecast using only the cycles before it.</p></div>` : ""}
+    ${audit ? `<div class="card"><h3>Safety check</h3><p>Replaying your history day by day, the app showed green on <b>${audit.greenDays}</b> of ${audit.totalDays} days and red on ${audit.redDays}. Green days that fell in a fertile window: <b>${audit.greenInFertileWindow}</b>.</p><p class="muted">The goal is zero. This checks the code on your own data, not clinical accuracy.</p></div>` : ""}`;
+
+  return `${header("Insights")}${statsHtml}${trustHtml}
+    <h2>Temperature this cycle</h2><div class="card">${current ? temperatureChart(days, current, finished[finished.length - 1], today) : '<p class="muted">Log a period start to begin a cycle.</p>'}</div>
     <h2>Cycle lengths</h2><div class="card">${history.length ? lengthChart(history) : '<p class="muted">No finished cycles yet.</p>'}</div>`;
 }
 
-function temperatureChart(days, cycle, today) {
+// Draws this cycle, with the previous cycle as a faint line for comparison.
+function temperatureChart(days, cycle, previousCycle, today) {
   const width = 320, height = 170, pad = 26;
-  const totalDays = Math.max(daysBetween(cycle.start, today) + 1, 14);
-  const points = [];
-  for (let offset = 0; offset < totalDays; offset++) {
-    const day = days[addDays(cycle.start, offset)];
-    if (typeof day?.temp === "number") points.push({ offset, temp: day.temp, ignored: day.badNight });
-  }
+  const totalDays = Math.max(daysBetween(cycle.start, today) + 1, previousCycle ? Math.min(previousCycle.length, 35) : 14, 14);
+  const readings = (startDate) => {
+    const points = [];
+    for (let offset = 0; offset < totalDays; offset++) {
+      const day = days[addDays(startDate, offset)];
+      if (typeof day?.temp === "number") points.push({ offset, temp: day.temp, ignored: day.badNight });
+    }
+    return points;
+  };
+  const points = readings(cycle.start);
   if (!points.length) return '<p class="muted">No temperatures yet this cycle.</p>';
-  const temps = points.map((point) => point.temp);
+  const ghost = previousCycle ? readings(previousCycle.start).filter((point) => !point.ignored) : [];
+  const temps = [...points, ...ghost].map((point) => point.temp);
   const low = Math.min(...temps) - 0.1, high = Math.max(...temps) + 0.1;
   const x = (offset) => pad + (offset / (totalDays - 1)) * (width - 2 * pad);
   const y = (temp) => height - pad - ((temp - low) / (high - low)) * (height - 2 * pad);
-  const line = points.filter((point) => !point.ignored).map((point) => `${x(point.offset)},${y(point.temp)}`).join(" ");
+  const path = (list) => list.map((point) => `${x(point.offset)},${y(point.temp)}`).join(" ");
   const dots = points.map((point) => `<circle cx="${x(point.offset)}" cy="${y(point.temp)}" r="3.5" fill="${point.ignored ? "var(--muted)" : "var(--accent)"}"/>`).join("");
   const ovulation = cycle.ovulation;
   const coverline = ovulation ? `<line x1="${pad}" x2="${width - pad}" y1="${y(ovulation.coverline)}" y2="${y(ovulation.coverline)}" stroke="var(--good)" stroke-dasharray="4"/>` : "";
   const ovulationX = ovulation ? x(daysBetween(cycle.start, ovulation.ovulationDate)) : 0;
   const ovulationMark = ovulation ? `<line x1="${ovulationX}" x2="${ovulationX}" y1="${pad}" y2="${height - pad}" stroke="var(--good)"/>` : "";
-  return `<svg class="chart" viewBox="0 0 ${width} ${height}">${coverline}${ovulationMark}<polyline fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linejoin="round" points="${line}"/>${dots}
+  return `<svg class="chart" viewBox="0 0 ${width} ${height}">${coverline}${ovulationMark}
+    ${ghost.length ? `<polyline fill="none" stroke="var(--muted)" stroke-opacity=".45" stroke-width="2" points="${path(ghost)}"/>` : ""}
+    <polyline fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linejoin="round" points="${path(points.filter((point) => !point.ignored))}"/>${dots}
     <text x="${pad}" y="${height - 8}">Day 1</text><text x="${width - pad}" y="${height - 8}" text-anchor="end">Day ${totalDays}</text></svg>
-    <p class="muted">${ovulation ? `Ovulation confirmed ${prettyDate(ovulation.ovulationDate, { month: "short", day: "numeric" })} (green line).` : "No temperature shift confirmed yet."} Grey dots are ignored nights.</p>`;
+    <p class="muted">${ovulation ? `Ovulation confirmed ${shortDate(ovulation.ovulationDate)} (green line).` : "No temperature shift confirmed yet."}${ghost.length ? " Faint line is your last cycle." : ""} Grey dots are ignored nights.</p>`;
 }
 
 function lengthChart(history) {
@@ -220,20 +296,33 @@ function lengthChart(history) {
 
 function renderSettings() {
   const ouraNights = Object.keys(ouraDays).length;
-  return `
-    <div class="header"><h1>Settings</h1></div>
+  const row = (id, iconName, label, value = "") => `<button class="row" id="${id}"><div class="icon">${icon(iconName)}</div><div class="grow">${label}</div><div class="value">${value}</div></button>`;
+  return `${header("Settings")}
     <h2>Look</h2>
     <div class="swatches">${THEMES.map(([id, label, color]) => `<button class="swatch ${settings.theme === id ? "on" : ""}" data-theme-choice="${id}"><span style="background:${color}"></span>${label}</button>`).join("")}</div>
-    <h2>Cycle</h2>
-    <button class="row" id="open-mode"><div class="icon">${icon("heart")}</div><div class="grow">Purpose</div><div class="value">${MODE_LABELS[settings.mode]}</div></button>
-    <h2>Connections</h2>
-    <button class="row" id="open-oura"><div class="icon">${icon("ring")}</div><div class="grow">Oura ring</div><div class="value">${ouraNights ? `${ouraNights} nights` : "Not connected"}</div></button>
-    <button class="row" id="open-partner"><div class="icon">${icon("share")}</div><div class="grow">Partner view</div></button>
-    <h2>Data</h2>
-    <button class="row" id="data-export"><div class="icon">${icon("disk")}</div><div class="grow">Export backup</div></button>
+    <h2>Cycle</h2>${row("open-mode", "heart", "Purpose", MODE_LABELS[settings.mode])}
+    <h2>Connections</h2>${row("open-oura", "ring", "Oura ring", ouraNights ? `${ouraNights} nights` : "Not connected")}${row("open-partner", "share", "Partner view")}
+    <h2>Data</h2>${row("open-report", "report", "Doctor report")}${row("data-export", "disk", "Export backup")}
     <label class="row"><div class="icon">${icon("disk")}</div><div class="grow">Import backup</div><input type="file" id="data-import" accept="application/json" hidden></label>
     <p class="muted" style="margin:16px 4px">Everything is stored only on this phone. Natural is not a medical device and is not clinically proven.</p>`;
 }
+
+// ---- Side menu ----
+
+const DRAWER_ITEMS = [
+  { tab: "today", label: "Today", color: "var(--accent)" }, { tab: "calendar", label: "Calendar", color: "var(--period)" },
+  { tab: "insights", label: "Insights", color: "var(--good)" }, { tab: "settings", label: "Settings", color: "var(--muted)" },
+  { action: "report", label: "Doctor report", icon: "report", color: "var(--warn)" }, { action: "oura", label: "Oura ring", icon: "ring", color: "var(--accent)" },
+  { action: "partner", label: "Partner view", icon: "share", color: "var(--period)" }, { action: "mode", label: "Purpose", icon: "heart", color: "var(--bad)" },
+];
+
+function buildDrawer() {
+  document.getElementById("drawer").innerHTML = `<div class="drawer-title">Natural</div>${DRAWER_ITEMS.map((item, index) =>
+    `<button class="${item.tab === currentTab ? "active-tab" : ""}" style="--menu-color:${item.color};animation-delay:${0.02 + index * 0.03}s" ${item.tab ? `data-go="${item.tab}"` : `data-do="${item.action}"`}><span class="menu-icon">${icon(item.icon || item.tab)}</span>${item.label}</button>`).join("")}`;
+}
+
+function openDrawer() { buildDrawer(); document.body.classList.add("drawer-open"); }
+function closeDrawer() { document.body.classList.remove("drawer-open"); }
 
 // ---- Sheets ----
 
@@ -244,6 +333,7 @@ function openSheet(html, bind) {
   holder.innerHTML = `<div class="backdrop"></div><div class="sheet"><div class="grab"></div>${html}</div>`;
   document.body.appendChild(holder);
   holder.querySelector(".backdrop").addEventListener("click", closeSheet);
+  enhanceInputs(holder);
   bind?.(holder.querySelector(".sheet"));
 }
 
@@ -252,44 +342,45 @@ function closeSheet() { document.getElementById("sheet-holder")?.remove(); }
 function openLogSheet(date) {
   const entry = manualDays[date] || {};
   const ouraTemp = ouraDays[date]?.temp;
+  const toggle = (label, key, isOn) => `<button class="chip ${key === "period" ? "period" : ""} ${isOn ? "on" : ""}" data-toggle="${key}">${label}</button>`;
+  const choice = (name, field, options) => options.map(([value, label]) => `<button class="chip ${entry[field] === value ? "on" : ""}" data-group="${name}" data-value="${value}">${label}</button>`).join("");
+  const yesNo = [["positive", "Positive"], ["negative", "Negative"]];
   openSheet(`
-    <h3>${prettyDate(date, { weekday: "long", month: "long", day: "numeric" })}</h3>
+    <div class="sheet-title"><h3>${prettyDate(date, { weekday: "long", month: "long", day: "numeric" })}</h3><button class="header-action" id="log-done">Done</button></div>
     <div class="stack">
-      <label class="field">Temperature ${ouraTemp !== undefined ? `(Oura gave ${ouraTemp.toFixed(2)})` : "(use the same unit every day)"}</label>
-      <input type="number" step="0.01" inputmode="decimal" id="log-temp" value="${entry.temp ?? ""}">
+      <label class="field">Temperature ${ouraTemp !== undefined ? `(Oura gave ${ouraTemp.toFixed(2)})` : "(same unit every day)"}</label>
+      <input type="number" step="0.01" inputmode="decimal" id="log-temp" value="${typeof entry.temp === "number" ? Number(entry.temp.toFixed(2)) : ""}" placeholder="e.g. 0.25">
       <label class="field">Today</label>
-      <div class="chips">
-        <button class="chip period ${entry.period ? "on" : ""}" data-toggle="period">Period</button>
-        <button class="chip ${entry.lhTest === "positive" ? "on" : ""}" data-toggle="lh-positive">Positive ovulation test</button>
-        <button class="chip ${entry.lhTest === "negative" ? "on" : ""}" data-toggle="lh-negative">Negative test</button>
-        <button class="chip ${entry.badNight ? "on" : ""}" data-toggle="bad-night">Ignore this night's temperature</button>
-      </div>
+      <div class="chips">${toggle("Period", "period", entry.period)}${toggle("Ignore this night's temperature", "badNight", entry.badNight)}</div>
+      <label class="field">Ovulation test</label><div class="chips">${choice("lh", "lhTest", yesNo)}</div>
+      <label class="field">Sex</label><div class="chips">${choice("sex", "sex", [["protected", "Protected"], ["unprotected", "Unprotected"]])}</div>
+      <label class="field">Pregnancy test</label><div class="chips">${choice("preg", "pregnancyTest", yesNo)}</div>
       <label class="field">Symptoms</label>
       <div class="chips">${SYMPTOMS.map((name) => `<button class="chip ${entry.symptoms?.includes(name) ? "on" : ""}" data-symptom="${name}">${name}</button>`).join("")}</div>
-      <label class="field">Notes</label><textarea id="log-notes" rows="2">${escapeHtml(entry.notes)}</textarea>
-      <button class="btn" id="log-save" style="margin-top:18px">Save</button>
+      <label class="field">Notes</label><textarea id="log-notes" rows="2" placeholder="Anything worth remembering">${escapeHtml(entry.notes)}</textarea>
     </div>`, (sheet) => {
-    // Chips toggle on tap; the lh chips are mutually exclusive.
     sheet.querySelectorAll(".chip").forEach((chip) => chip.addEventListener("click", () => {
       lightTouch();
       const turningOn = !chip.classList.contains("on");
-      if (chip.dataset.toggle?.startsWith("lh-")) sheet.querySelectorAll('[data-toggle^="lh-"]').forEach((other) => other.classList.remove("on"));
+      if (chip.dataset.group) sheet.querySelectorAll(`[data-group="${chip.dataset.group}"]`).forEach((other) => other.classList.remove("on"));
       chip.classList.toggle("on", turningOn);
     }));
-    sheet.querySelector("#log-save").addEventListener("click", () => {
+    sheet.querySelector("#log-done").addEventListener("click", () => {
       const isOn = (selector) => sheet.querySelector(selector)?.classList.contains("on");
+      const groupValue = (name) => sheet.querySelector(`[data-group="${name}"].on`)?.dataset.value;
       const tempText = sheet.querySelector("#log-temp").value;
       manualDays[date] = JSON.parse(JSON.stringify({
         temp: tempText === "" ? undefined : Number(tempText),
         period: isOn('[data-toggle="period"]') || undefined,
-        lhTest: isOn('[data-toggle="lh-positive"]') ? "positive" : isOn('[data-toggle="lh-negative"]') ? "negative" : undefined,
-        badNight: isOn('[data-toggle="bad-night"]') || undefined,
-        symptoms: [...sheet.querySelectorAll("[data-symptom].on")].map((chip) => chip.dataset.symptom),
+        badNight: isOn('[data-toggle="badNight"]') || undefined,
+        lhTest: groupValue("lh"), sex: groupValue("sex"), pregnancyTest: groupValue("preg"),
+        symptoms: [...sheet.querySelectorAll("[data-symptom].on")].map((element) => element.dataset.symptom),
         notes: sheet.querySelector("#log-notes").value.trim() || undefined,
       }));
       save("days", manualDays);
       closeSheet();
       render();
+      toast("Saved");
     });
   });
 }
@@ -299,15 +390,30 @@ function openModeSheet() {
     <div class="stack">${Object.entries(MODE_LABELS).map(([id, label]) => `<button class="row" data-mode="${id}"><div class="grow">${label}</div>${settings.mode === id ? "✓" : ""}</button>`).join("")}</div>
     <p class="warning">Birth control mode is not clinically validated. Do not rely on it alone.</p>`, (sheet) => {
     sheet.querySelectorAll("[data-mode]").forEach((button) => button.addEventListener("click", () => {
+      if (button.dataset.mode === "pregnant") return openPregnancySheet();
       settings.mode = button.dataset.mode; save("settings", settings); closeSheet(); render();
     }));
+  });
+}
+
+// Pregnancy mode needs the first day of the last period. The phone's own date picker handles the typing.
+function openPregnancySheet() {
+  const lastPeriod = findCycleStarts(mergedDays()).pop() || "";
+  openSheet(`<h3>Pregnancy mode</h3><p class="muted">Tracks your week and due date. Please see a doctor to confirm.</p>
+    <div class="stack"><label class="field">First day of your last period</label><input type="date" id="pregnancy-start" value="${settings.pregnancyStart || lastPeriod}" max="${todayIso()}">
+    <button class="btn" id="pregnancy-save" style="margin-top:18px">Start pregnancy mode</button></div>`, (sheet) => {
+    sheet.querySelector("#pregnancy-save").addEventListener("click", () => {
+      const chosen = sheet.querySelector("#pregnancy-start").value;
+      if (!chosen) return toast("Pick a date first");
+      settings.pregnancyStart = chosen; settings.mode = "pregnant"; save("settings", settings); closeSheet(); render();
+    });
   });
 }
 
 function openOuraSheet() {
   openSheet(`<h3>Oura ring</h3><p class="muted" id="sync-message">${Object.keys(ouraDays).length} nights stored on this phone.</p>
     <div class="stack">
-      <label class="field">Worker address</label><input type="text" id="set-worker" value="${escapeHtml(settings.workerUrl)}" placeholder="https://natural-oura.example.workers.dev" autocapitalize="off">
+      <label class="field">Worker address</label><input type="text" id="set-worker" value="${escapeHtml(settings.workerUrl)}" placeholder="https://natural-oura.example.workers.dev" autocapitalize="off" inputmode="url">
       <label class="field">App secret</label><input type="password" id="set-secret" value="${escapeHtml(settings.appSecret)}">
       <button class="btn" id="set-sync" style="margin-top:18px">Save and sync now</button>
     </div>`, (sheet) => sheet.querySelector("#set-sync").addEventListener("click", syncOura));
@@ -324,6 +430,33 @@ function openPartnerSheet() {
   });
 }
 
+function reportText() {
+  const today = todayIso();
+  const insights = cycleInsights(mergedDays(), today);
+  if (!insights) return "Not enough data yet. Log at least one full cycle.";
+  const lines = [
+    `Cycle summary as of ${today}`,
+    `Cycles tracked: ${insights.cycleCount}`,
+    `Average cycle length: ${insights.averageLength.toFixed(1)} days (shortest ${insights.shortest}, longest ${insights.longest}), ${insights.regularity.toLowerCase()}`,
+    `Average period length: ${insights.averagePeriodLength.toFixed(1)} days`,
+  ];
+  if (insights.averageLutealDays !== null) lines.push(`Average luteal phase: ${insights.averageLutealDays.toFixed(1)} days (ovulation found in ${insights.ovulationDetectedIn} cycles)`);
+  lines.push("Source: self-tracked temperature and logs. Not a medical device.");
+  return lines.join("\n");
+}
+
+function openReportSheet() {
+  openSheet(`<h3>Doctor report</h3><p class="muted">A plain summary to show or send. The CSV has every daily entry.</p>
+    <div class="card" style="white-space:pre-wrap">${escapeHtml(reportText())}</div>
+    <div class="stack"><button class="btn" id="report-copy">Copy summary</button><button class="btn soft" id="report-csv">Download CSV</button></div>`, (sheet) => {
+    sheet.querySelector("#report-copy").addEventListener("click", async () => { await navigator.clipboard?.writeText(reportText()); sheet.querySelector("#report-copy").textContent = "Copied ✓"; });
+    sheet.querySelector("#report-csv").addEventListener("click", () => {
+      const file = new Blob([toCsv(mergedDays())], { type: "text/csv" });
+      Object.assign(document.createElement("a"), { href: URL.createObjectURL(file), download: `natural-${todayIso()}.csv` }).click();
+    });
+  });
+}
+
 function partnerLinkFor(status) {
   const snapshot = { color: status.color, date: todayIso(), mode: settings.mode, fertility: status.fertility };
   return `${location.origin}${location.pathname}#partner=${btoa(JSON.stringify(snapshot))}`;
@@ -331,9 +464,8 @@ function partnerLinkFor(status) {
 
 function renderPartnerView(snapshot) {
   const wording = describeStatus({ color: snapshot.color, fertility: snapshot.fertility }, snapshot.mode);
-  return `<div class="header"><h1>Natural</h1></div><div class="hero ${snapshot.color === "green" ? "green" : "red"}"><div class="ring">
-    <svg viewBox="0 0 232 232"><circle class="progress" cx="116" cy="116" r="100" fill="none" stroke-width="14"/></svg>
-    <div class="center"><div class="big">${escapeHtml(wording.headline)}</div><div class="small">As of ${escapeHtml(snapshot.date)}</div></div></div></div>
+  return `<div class="header"><div class="titles"><h1>Natural</h1></div></div><div class="hero ${snapshot.color === "green" ? "green" : "red"}">
+    ${ringHtml({ headline: wording.headline, small: `As of ${snapshot.date}`, progress: 1, id: "ring-progress" })}</div>
     <p class="muted" style="text-align:center">${escapeHtml(wording.warning)}</p>`;
 }
 
@@ -345,30 +477,74 @@ function render() {
   if (partnerHash) {
     document.querySelector("nav").hidden = true;
     try { app.innerHTML = renderPartnerView(JSON.parse(atob(partnerHash))); } catch { app.textContent = "Invalid partner link."; }
+    animateRing();
     return;
   }
-  app.innerHTML = { today: renderToday, calendar: renderCalendar, charts: renderCharts, settings: renderSettings }[currentTab]();
+  app.innerHTML = { today: renderToday, calendar: renderCalendar, insights: renderInsights, settings: renderSettings }[currentTab]();
   document.querySelectorAll("nav button").forEach((button) => button.classList.toggle("active", button.dataset.tab === currentTab));
+  monthSlide = "";
   bindHandlers();
+  animateRing();
+}
+
+function animateRing() {
   const ring = document.getElementById("ring-progress");
   if (ring) requestAnimationFrame(() => requestAnimationFrame(() => ring.setAttribute("stroke-dashoffset", ring.dataset.target)));
+}
+
+function changeMonth(direction) {
+  if (direction === 0) { calendarMonth = todayIso().slice(0, 7); calendarSelected = todayIso(); monthSlide = ""; }
+  else {
+    calendarMonth = addDays(`${calendarMonth}-01`, direction > 0 ? 32 : -1).slice(0, 7);
+    monthSlide = direction > 0 ? "from-right" : "from-left";
+  }
+  render();
 }
 
 function bindHandlers() {
   const on = (id, event, handler) => document.getElementById(id)?.addEventListener(event, handler);
   document.querySelectorAll("[data-log-date]").forEach((element) => element.addEventListener("click", () => { lightTouch(); openLogSheet(element.dataset.logDate); }));
+  document.querySelectorAll("[data-select-date]").forEach((element) => element.addEventListener("click", () => { lightTouch(); calendarSelected = element.dataset.selectDate; render(); }));
+  document.querySelectorAll("[data-delete-date]").forEach((element) => element.addEventListener("click", () => deleteEntry(element.dataset.deleteDate)));
   document.querySelectorAll("[data-theme-choice]").forEach((element) => element.addEventListener("click", () => {
     settings.theme = element.dataset.themeChoice; save("settings", settings); applyTheme(); render();
   }));
+  document.querySelectorAll("[data-alert-action]").forEach((element) => element.addEventListener("click", openPregnancySheet));
+  on("open-drawer", "click", openDrawer);
   on("quick-period", "click", () => quickToggle("period"));
   on("quick-lh", "click", () => quickToggle("lhTest"));
-  on("month-prev", "click", () => { calendarMonth = addDays(`${calendarMonth}-01`, -1).slice(0, 7); render(); });
-  on("month-next", "click", () => { calendarMonth = addDays(`${calendarMonth}-01`, 32).slice(0, 7); render(); });
+  on("month-prev", "click", () => changeMonth(-1));
+  on("month-next", "click", () => changeMonth(1));
+  on("month-today", "click", () => changeMonth(0));
   on("open-mode", "click", openModeSheet);
   on("open-oura", "click", openOuraSheet);
   on("open-partner", "click", openPartnerSheet);
+  on("open-report", "click", openReportSheet);
   on("data-export", "click", exportData);
   on("data-import", "change", importData);
+  watchMonthSwipe();
+}
+
+// Swipe the month grid sideways to change month.
+function watchMonthSwipe() {
+  const grid = document.querySelector(".month-swipe");
+  if (!grid) return;
+  let from = null;
+  grid.addEventListener("touchstart", (event) => { from = { x: event.touches[0].clientX, y: event.touches[0].clientY }; }, { passive: true });
+  grid.addEventListener("touchend", (event) => {
+    if (!from) return;
+    const dx = event.changedTouches[0].clientX - from.x, dy = event.changedTouches[0].clientY - from.y;
+    from = null;
+    if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) { lightTouch(); changeMonth(dx < 0 ? 1 : -1); }
+  }, { passive: true });
+}
+
+function deleteEntry(date) {
+  const removed = manualDays[date];
+  delete manualDays[date];
+  save("days", manualDays);
+  render();
+  toast("Entry deleted", () => { manualDays[date] = removed; save("days", manualDays); render(); });
 }
 
 // One-tap logging from the Today screen.
@@ -381,6 +557,13 @@ function quickToggle(field) {
   manualDays[today] = JSON.parse(JSON.stringify(entry));
   save("days", manualDays);
   render();
+}
+
+async function fetchOura() {
+  const response = await fetch(`${settings.workerUrl}/temps`, { headers: { Authorization: `Bearer ${settings.appSecret}` } });
+  const body = await response.json();
+  if (!response.ok) throw new Error(body.error || response.status);
+  return body;
 }
 
 async function syncOura() {
@@ -398,15 +581,21 @@ async function syncOura() {
   }
 }
 
-async function fetchOura() {
-  const response = await fetch(`${settings.workerUrl}/temps`, { headers: { Authorization: `Bearer ${settings.appSecret}` } });
-  const body = await response.json();
-  if (!response.ok) throw new Error(body.error || response.status);
-  return body;
+// Pull-to-refresh: re-sync Oura when it is set up.
+async function refreshFromOura() {
+  if (!settings.workerUrl || !settings.appSecret) return toast("Connect Oura in Settings to sync");
+  try {
+    ouraDays = await fetchOura();
+    save("oura", ouraDays);
+    render();
+    toast(`Synced ${Object.keys(ouraDays).length} nights`);
+  } catch (error) {
+    toast(`Sync failed: ${error.message}`);
+  }
 }
 
 function exportData() {
-  const backup = new Blob([JSON.stringify({ days: manualDays, settings: { mode: settings.mode, theme: settings.theme } })], { type: "application/json" });
+  const backup = new Blob([JSON.stringify({ days: manualDays, settings: { mode: settings.mode, theme: settings.theme, pregnancyStart: settings.pregnancyStart } })], { type: "application/json" });
   Object.assign(document.createElement("a"), { href: URL.createObjectURL(backup), download: `natural-backup-${todayIso()}.json` }).click();
 }
 
@@ -418,16 +607,29 @@ async function importData(event) {
   save("settings", settings);
   applyTheme();
   render();
+  toast("Backup imported");
 }
 
+function goTo(tab) { currentTab = tab; closeSheet(); closeDrawer(); render(); window.scrollTo(0, 0); }
+
 document.querySelectorAll("nav button").forEach((button) => {
-  button.innerHTML = `${icon(button.dataset.tab)}<span>${button.dataset.tab[0].toUpperCase() + button.dataset.tab.slice(1)}</span>`;
-  button.addEventListener("click", () => { lightTouch(); currentTab = button.dataset.tab; closeSheet(); render(); window.scrollTo(0, 0); });
+  button.innerHTML = `${icon(button.dataset.tab)}<span>${capitalize(button.dataset.tab)}</span>`;
+  button.addEventListener("click", () => { lightTouch(); goTo(button.dataset.tab); });
 });
+document.getElementById("drawer").addEventListener("click", (event) => {
+  const item = event.target.closest("button");
+  if (!item) return;
+  lightTouch();
+  if (item.dataset.go) return goTo(item.dataset.go);
+  closeDrawer();
+  ({ report: openReportSheet, oura: openOuraSheet, partner: openPartnerSheet, mode: openModeSheet })[item.dataset.do]();
+});
+document.getElementById("scrim").addEventListener("click", closeDrawer);
 window.addEventListener("hashchange", render);
 matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => { if (settings.theme === "auto") applyTheme(); });
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
 applyTheme();
+initTouch({ onRefresh: refreshFromOura, openDrawer, closeDrawer });
 render();
 // Quietly refresh Oura data on open when it has been set up.
 if (settings.workerUrl && settings.appSecret) {

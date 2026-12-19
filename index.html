@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Natural">
   <meta name="theme-color" content="#0d0e11">
@@ -17,10 +17,13 @@
 </head>
 <body>
   <main id="app"></main>
+  <div id="scrim"></div>
+  <aside id="drawer" aria-label="Menu"></aside>
+  <div id="toast" role="status"></div>
   <nav>
     <button data-tab="today"></button>
     <button data-tab="calendar"></button>
-    <button data-tab="charts"></button>
+    <button data-tab="insights"></button>
     <button data-tab="settings"></button>
   </nav>
   <script type="module" src="app.js"></script>
