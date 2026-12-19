@@ -64,3 +64,40 @@ test("csv: formulas are neutralised and quotes escaped", () => {
   const csv = toCsv({ [START]: { temp: 0.1, notes: '=HYPERLINK("x")' } });
   assert.ok(csv.includes(`"'=HYPERLINK(""x"")"`));
 });
+
+test("pregnancy: dated from the confirmed ovulation when there is one (due 266 days after it)", () => {
+  // Fifth cycle ovulates on day 21, so conception was a week later than a 28-day cycle assumes.
+  const sim = simulate({ startDate: START, cycleSpecs: [...regular(4), { length: 34 }] });
+  const lastPeriod = sim.truth[4].start;
+  const days = { ...sim.days };
+  delete days[sim.endDate]; // no period came: pregnant
+  const today = addDays(lastPeriod, 60);
+  const progress = pregnancyProgress(lastPeriod, today, days);
+  assert.equal(progress.datedBy, "ovulation");
+  assert.equal(progress.dueDate, addDays(sim.truth[4].ovulationDate, 266));
+  assert.equal(progress.daysPregnant, 60 - 6);
+});
+
+test("pregnancy: without a confirmed ovulation, long usual cycles push the due date later", () => {
+  const sim = simulate({ startDate: START, cycleSpecs: regular(4, 35) });
+  const days = { ...sim.days };
+  for (let offset = 0; offset < 40; offset++) delete days[addDays(sim.endDate, offset)]?.temp;
+  const progress = pregnancyProgress(sim.endDate, addDays(sim.endDate, 40), days);
+  assert.equal(progress.datedBy, "cycle length");
+  assert.equal(progress.dueDate, addDays(sim.endDate, 287));
+});
+
+test("pregnancy: trimesters follow ACOG (week 13 is still the first)", () => {
+  assert.equal(pregnancyProgress("2026-01-01", addDays("2026-01-01", 13 * 7 + 6)).trimester, 1);
+  assert.equal(pregnancyProgress("2026-01-01", addDays("2026-01-01", 14 * 7)).trimester, 2);
+  assert.equal(pregnancyProgress("2026-01-01", addDays("2026-01-01", 28 * 7)).trimester, 3);
+});
+
+test("insights: luteal phase uses the same definition everywhere (day after ovulation to day before the period)", () => {
+  const sim = simulate({ startDate: START, cycleSpecs: regular(5, 30).map((spec) => ({ ...spec, lutealDays: 12 })) });
+  const insights = cycleInsights(sim.days, sim.endDate);
+  const status = dailyStatus(sim.days, addDays(sim.endDate, 2));
+  assert.equal(Math.round(insights.averageLutealDays), 12);
+  assert.equal(Math.round(status.prediction.lutealDays), 12);
+  assert.equal(Math.round(insights.averageOvulationDay), 18);
+});

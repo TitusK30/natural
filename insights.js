@@ -1,5 +1,5 @@
 // Statistics, self-checks and alerts built on top of algorithm.js. Pure functions, no DOM.
-import { addDays, buildCycles, dailyStatus, daysBetween, predictCycle } from "./algorithm.js";
+import { SETTINGS, addDays, buildCycles, dailyStatus, daysBetween, predictCycle } from "./algorithm.js";
 
 const average = (values) => (values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null);
 
@@ -19,7 +19,9 @@ export function cycleInsights(days, today) {
   const { finished } = buildCycles(days, today);
   if (!finished.length) return null;
   const lengths = finished.map((cycle) => cycle.length);
+  // Implausible shifts (luteal phase outside 7-17 days) are left out of the averages but still counted as found.
   const withOvulation = finished.filter((cycle) => cycle.ovulation);
+  const plausible = withOvulation.filter((cycle) => cycle.ovulationPlausible);
   const spread = lengths.length > 1 ? spreadOf(lengths) : 0;
   return {
     cycleCount: finished.length,
@@ -28,8 +30,8 @@ export function cycleInsights(days, today) {
     longest: Math.max(...lengths),
     regularity: spread <= 2 ? "Very regular" : spread <= 4 ? "Fairly regular" : "Irregular",
     averagePeriodLength: average(finished.map((cycle) => periodLengthOf(days, cycle))),
-    averageLutealDays: average(withOvulation.map((cycle) => cycle.length - daysBetween(cycle.start, cycle.ovulation.ovulationDate) - 1)),
-    averageOvulationDay: average(withOvulation.map((cycle) => daysBetween(cycle.start, cycle.ovulation.ovulationDate) + 1)),
+    averageLutealDays: average(plausible.map((cycle) => cycle.lutealDays)),
+    averageOvulationDay: average(plausible.map((cycle) => cycle.ovulationDay)),
     ovulationDetectedIn: `${withOvulation.length} of ${finished.length}`,
   };
 }
@@ -47,6 +49,7 @@ export function forecastAccuracy(days, today) {
 
 // Replays your history day by day with only the data known on each day, and counts green days that fell in the
 // fertile window (5 days before to 1 day after the ovulation your temperatures later confirmed). Zero is the goal.
+// The replay filters the data once per day, so it is quadratic in history length; fine for years of one person's data.
 export function safetyAudit(days, today) {
   const { finished } = buildCycles(days, today);
   let greenDays = 0, redDays = 0, greenInFertileWindow = 0;
@@ -58,7 +61,7 @@ export function safetyAudit(days, today) {
       isGreen ? greenDays++ : redDays++;
       if (isGreen && cycle.ovulation) {
         const offset = daysBetween(cycle.ovulation.ovulationDate, date);
-        if (offset >= -5 && offset <= 1) greenInFertileWindow++;
+        if (offset >= -SETTINGS.fertileDaysBeforeOvulation && offset <= SETTINGS.fertileDaysAfterOvulation) greenInFertileWindow++;
       }
     }
   }
@@ -109,14 +112,30 @@ export function buildAlerts({ days, today, status, mode, isFertileDate }) {
   return alerts;
 }
 
-// Pregnancy dates from the first day of the last period.
-export function pregnancyProgress(lastPeriodStart, today) {
-  const daysPregnant = daysBetween(lastPeriodStart, today);
+// Pregnancy dates. Counted from the first day of the last period (Naegele: due 280 days later), but when the
+// cycle's ovulation was confirmed by temperature the date is set from ovulation instead (due 266 days after it),
+// and otherwise shifted by how much your usual cycle differs from 28 days. Ovulation dating is the more accurate one.
+// Trimesters follow ACOG: first through week 13, second through week 27.
+export function pregnancyProgress(lastPeriodStart, today, days = null) {
+  let datingOffset = 0, datedBy = "last period";
+  if (days) {
+    const { finished, current } = buildCycles(days, today);
+    const conceptionCycle = [...finished, current].find((cycle) => cycle?.start === lastPeriodStart);
+    const ovulationDay = conceptionCycle?.ovulation && daysBetween(lastPeriodStart, conceptionCycle.ovulation.ovulationDate) + 1;
+    const earlier = finished.filter((cycle) => cycle.start < lastPeriodStart).slice(-SETTINGS.recentCyclesUsed);
+    if (ovulationDay && ovulationDay >= 8 && ovulationDay <= 60) {
+      datingOffset = ovulationDay - 15; datedBy = "ovulation";
+    } else if (earlier.length >= 2) {
+      const usualLength = Math.round(average(earlier.map((cycle) => cycle.length)));
+      if (usualLength >= 21 && usualLength <= 45) { datingOffset = usualLength - 28; datedBy = "cycle length"; }
+    }
+  }
+  const daysPregnant = daysBetween(lastPeriodStart, today) - datingOffset;
   const week = Math.floor(daysPregnant / 7);
   return {
-    daysPregnant, week, dayOfWeek: daysPregnant % 7,
-    dueDate: addDays(lastPeriodStart, 280),
-    trimester: week < 13 ? 1 : week < 28 ? 2 : 3,
+    daysPregnant, week, dayOfWeek: ((daysPregnant % 7) + 7) % 7, datedBy,
+    dueDate: addDays(lastPeriodStart, 280 + datingOffset),
+    trimester: week < 14 ? 1 : week < 28 ? 2 : 3,
     progress: Math.min(Math.max(daysPregnant / 280, 0), 1),
   };
 }

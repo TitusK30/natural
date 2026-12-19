@@ -180,11 +180,11 @@ function renderToday() {
 
   if (settings.mode === "pregnant" && settings.pregnancyStart) {
     glowTone = "calm";
-    const progress = pregnancyProgress(settings.pregnancyStart, today);
+    const progress = pregnancyProgress(settings.pregnancyStart, today, days);
     return `${todayHeader}<div class="hero pregnant">${ringHtml({ label: "Week", big: progress.week, small: `Day ${progress.dayOfWeek + 1} · Trimester ${progress.trimester}`, progress: progress.progress })}
       ${statusPill(`Due ${prettyDate(progress.dueDate, { month: "short", day: "numeric" })} · ${Math.max(280 - progress.daysPregnant, 0)} days to go`, "calm")}</div>
       <div class="card week">${weekHtml}</div>${logButton}
-      <p class="muted footnote">Dates are estimated from your last period. Confirm with your doctor.</p>`;
+      <p class="muted footnote">Dates are estimated from ${progress.datedBy === "ovulation" ? "your confirmed ovulation" : progress.datedBy === "cycle length" ? "your last period and usual cycle length" : "your last period"}. Confirm with your doctor.</p>`;
   }
 
   const periodToday = Boolean(manualDays[today]?.period);
