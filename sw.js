@@ -1,5 +1,5 @@
 // Caches the app files so logging works offline. Oura sync needs a connection.
-const CACHE_NAME = "natural-v7";
+const CACHE_NAME = "natural-v8";
 const APP_FILES = ["./", "index.html", "app.js", "algorithm.js", "insights.js", "health.js", "backup.js", "symptoms.js", "touch.js", "style.css", "manifest.webmanifest", "version.json", "icon.png", "apple-touch-icon.png"];
 
 self.addEventListener("install", (event) => {

@@ -8,7 +8,6 @@ import {
 } from "./health.js";
 import { downloadBackup, listBackups, uploadBackup } from "./backup.js";
 
-const MODE_LABELS = { tracking: "Tracking", conceive: "Trying to conceive", birth_control: "Birth control", pregnant: "Pregnant" };
 const THEMES = [
   ["auto", "Auto", "linear-gradient(135deg,#0d0e11 50%,#f2f3f7 50%)"], ["dusk", "Dusk", "#1a1c21"], ["daylight", "Daylight", "#ffffff"],
   ["parchment", "Parchment", "#f3e9d7"], ["bright", "Bright", "#1cb0f6"], ["blush", "Blush", "#f5c9c3"],
@@ -35,6 +34,12 @@ const ICONS = {
   pulse: "M3 12h4l2-6 4 12 2-6h6",
   help: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6V14 M12 17.2v.1",
   cloud: "M7 18h10a4 4 0 0 0 .5-8A6 6 0 0 0 6 9.5 4.3 4.3 0 0 0 7 18z",
+  orbit: "M20 12a8 8 0 1 1-3.2-6.4 M20 4v4h-4 M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
+  shield: "M12 3l7 3v5.5c0 4.4-2.9 8-7 9.5-4.1-1.5-7-5.1-7-9.5V6z M9 12l2 2 4-4",
+  bloom: "M12 21v-7 M12 14c-3.5 0-6-2.5-6-6 3.5 0 6 2.5 6 6z M12 14c3.5 0 6-2.5 6-6-3.5 0-6 2.5-6 6z M12 10.5a2.5 2.5 0 1 1 0-5 2.5 2.5 0 0 1 0 5z",
+  spark: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z",
+  sync: "M20 11a8 8 0 0 0-14.6-4.5L4 8 M4 4v4h4 M4 13a8 8 0 0 0 14.6 4.5L20 16 M20 20v-4h-4",
+  restore: "M3 12a9 9 0 1 0 3-6.7L3 8 M3 3v5h5 M12 7v5l3 2",
 };
 const icon = (name) => `<svg viewBox="0 0 24 24"><path d="${ICONS[name]}"/></svg>`;
 
@@ -112,7 +117,7 @@ function applyTheme() {
 let toastTimer;
 function toast(message, undo) {
   const element = document.getElementById("toast");
-  const tone = /fail|first|connect/i.test(message) ? "warn" : message.endsWith("...") ? "busy" : "done";
+  const tone = /fail|first|connect|couldn|offline/i.test(message) ? "warn" : message.endsWith("...") ? "busy" : "done";
   element.innerHTML = `<span class="toast-icon ${tone}">${tone === "warn" ? "!" : tone === "done" ? icon("check") : ""}</span><span class="toast-text">${escapeHtml(message)}</span>${undo ? '<button id="toast-undo">Undo</button>' : ""}`;
   element.classList.add("show");
   element.querySelector("#toast-undo")?.addEventListener("click", () => { undo(); element.classList.remove("show"); });
@@ -198,7 +203,7 @@ function ringHtml({ label, big, small, progress, extra = "" }) {
 }
 
 const statusPill = (text, tone) => `<div class="status-pill ${tone}"><span class="pulse"></span>${escapeHtml(text)}</div>`;
-const statsButton = `<button class="icon-button" id="open-stats" aria-label="Cycle stats">${icon("stats")}</button>`;
+const statsButton = `<button class="icon-button" id="open-stats" aria-label="Insights">${icon("stats")}</button>`;
 
 // ---- Prompts on Today: one tap to act on what would make the app more reliable ----
 
@@ -331,7 +336,6 @@ function renderToday() {
     </div>
     ${phase ? `<div class="phase"><b>${phase.name}</b><span>${phase.hint}</span></div>` : ""}
     ${forecast ? `<div class="forecast-card"><span class="forecast-icon">${icon("drop")}</span><div><b>${forecast.title}</b><p>${escapeHtml(forecast.text)}</p></div></div>` : ""}
-    ${wording.warning ? `<div class="warning">${wording.warning}</div>` : ""}
     ${promptsHtml(prompts)}
     ${alertsHtml(alerts)}
     <div class="card week">${weekHtml}</div>
@@ -433,112 +437,405 @@ function renderCalendar() {
     ${recentDates.length ? `<h2>Recent entries <span class="hint">swipe left to delete</span></h2>${recentDates.map((date) => `<div class="swipe-wrap"><button class="swipe-delete" data-delete-date="${date}">Delete</button><button class="row swipe-item" data-log-date="${date}"><div class="grow">${prettyDate(date, { weekday: "short", month: "short", day: "numeric" })}</div><div class="value">${escapeHtml(recentLabel(manualDays[date]))}</div></button></div>`).join("")}` : ""}`;
 }
 
+// ---- Segmented controls (Insights and Settings each have a few views) ----
+
+const INSIGHT_VIEWS = [["overview", "Overview"], ["body", "Body"], ["accuracy", "Accuracy"]];
+const SETTINGS_VIEWS = [["general", "General"], ["report", "Doctor report"], ["ring", "Ring & partner"]];
+let insightsView = "overview";
+let settingsView = "general";
+let segmentMove = null; // { name, from, slide }: lets the highlight glide from the old choice to the new one
+
+function segmented(name, views, current) {
+  const index = Math.max(0, views.findIndex(([id]) => id === current));
+  const from = segmentMove?.name === name ? segmentMove.from : index;
+  return `<div class="segmented" data-segmented="${name}" data-index="${index}" style="--count:${views.length};--index:${from}" role="tablist"><span class="seg-pill"></span>${views.map(([id, label]) =>
+    `<button role="tab" aria-selected="${id === current}" class="${id === current ? "on" : ""}" data-seg="${name}:${id}">${label}</button>`).join("")}</div>`;
+}
+
+const segmentBody = (name, html) => `<div class="seg-body ${segmentMove?.name === name ? segmentMove.slide : ""}">${html}</div>`;
+
+function chooseSegment(button) {
+  const [name, id] = button.dataset.seg.split(":");
+  const views = name === "insights" ? INSIGHT_VIEWS : SETTINGS_VIEWS;
+  const current = name === "insights" ? insightsView : settingsView;
+  if (id === current) return;
+  lightTouch();
+  const from = views.findIndex(([view]) => view === current);
+  const to = views.findIndex(([view]) => view === id);
+  segmentMove = { name, from, slide: to > from ? "from-right" : "from-left" };
+  if (name === "insights") insightsView = id; else settingsView = id;
+  render();
+}
+
+// ---- Insights ----
+
+const PHASE_TONES = { period: "var(--period)", follicular: "var(--accent)", ovulation: "var(--good)", luteal: "var(--warn)", premenstrual: "var(--bad)" };
+
+// The average cycle drawn as a wheel: period, the days before the fertile window, the fertile window, and the
+// luteal phase, with a dot for where you are today.
+function cycleWheel(length, periodDays, ovulationDay, cycleDay) {
+  const radius = 52, circumference = 2 * Math.PI * radius, gap = 2.2;
+  const fertileStart = Math.max(periodDays + 1, ovulationDay - 5), fertileEnd = Math.min(length, ovulationDay + 1);
+  const parts = [
+    [1, periodDays, "var(--wheel-period)"], [periodDays + 1, fertileStart - 1, "var(--wheel-follicular)"],
+    [fertileStart, fertileEnd, "var(--wheel-fertile)"], [fertileEnd + 1, length, "var(--wheel-luteal)"],
+  ].filter(([from, to]) => to >= from);
+  const arc = ([from, to, color], index) => {
+    const start = ((from - 1) / length) * circumference, size = ((to - from + 1) / length) * circumference;
+    return `<circle class="wheel-arc" style="animation-delay:${0.15 + index * 0.12}s" cx="70" cy="70" r="${radius}" fill="none" stroke="${color}" stroke-width="13" stroke-linecap="round"
+      stroke-dasharray="${Math.max(size - gap - 13, 0.1)} ${circumference}" stroke-dashoffset="${-(start + gap / 2 + 6.5)}"/>`;
+  };
+  const angle = cycleDay ? ((Math.min(cycleDay, length) - 0.5) / length) * 2 * Math.PI : null;
+  const marker = angle === null ? "" : `<circle class="wheel-today" cx="${70 + radius * Math.sin(angle)}" cy="${70 - radius * Math.cos(angle)}" r="8.5"/>`;
+  return `<svg class="wheel" viewBox="0 0 140 140" aria-hidden="true"><g transform="rotate(-90 70 70)">
+      <circle cx="70" cy="70" r="${radius}" fill="none" stroke="color-mix(in srgb, var(--ink) 7%, transparent)" stroke-width="13"/>${parts.map(arc).join("")}</g>${marker}
+      <text x="70" y="66" text-anchor="middle" class="wheel-big">${cycleDay ? `Day ${cycleDay}` : `${length}`}</text>
+      <text x="70" y="86" text-anchor="middle" class="wheel-small">${cycleDay ? `of about ${length}` : "day cycle"}</text></svg>`;
+}
+
 function renderInsights() {
   const days = mergedDays();
   const today = todayIso();
-  const insights = cycleInsights(days, today);
-  const accuracy = forecastAccuracy(days, today);
-  const audit = safetyAudit(days, today);
-  const { current, finished } = buildCycles(days, today);
-  const history = cycleLengthHistory(days, today);
-  const STAT_COLORS = ["var(--accent)", "var(--good)", "var(--period)", "var(--warn)", "var(--accent)", "var(--good)"];
-  let statIndex = 0;
-  const stat = (value, label) => `<div class="stat" style="--c:${STAT_COLORS[statIndex++ % STAT_COLORS.length]}"><b>${value}</b><span>${label}</span></div>`;
-  const number = (value) => (value === null ? "–" : value.toFixed(1));
-
-  const statsHtml = insights ? `<div class="stats">
-      ${stat(number(insights.averageLength), "Avg cycle (days)")}${stat(insights.regularity, "Regularity")}
-      ${stat(number(insights.averagePeriodLength), "Avg period (days)")}${stat(number(insights.averageLutealDays), "Luteal phase (days)")}
-      ${stat(insights.averageOvulationDay === null ? "–" : `Day ${Math.round(insights.averageOvulationDay)}`, "Usual ovulation")}${stat(insights.ovulationDetectedIn, "Ovulation found")}</div>` : '<div class="card"><p class="muted">Insights appear after your first finished cycle.</p></div>';
-
-  const trustHtml = `${accuracy ? `<div class="card"><h3>Forecast accuracy</h3><p>Cycle-length forecasts were off by <b>${accuracy.averageErrorDays.toFixed(1)} days</b> on average across ${accuracy.cyclesChecked} cycles, each forecast using only the cycles before it.</p></div>` : ""}
-    ${audit ? `<div class="card"><h3>Safety check</h3><p>Replaying your history day by day, the app showed green on <b>${audit.greenDays}</b> of ${audit.totalDays} days and red on ${audit.redDays}. Green days that fell in a fertile window: <b>${audit.greenInFertileWindow}</b>.</p><p class="muted">The goal is zero. This checks the code on your own data, not clinical accuracy.</p></div>` : ""}`;
-
-  const patterns = phasePatterns(days, today);
-  const show = (value, format) => (value === null ? "–" : format(value));
-  const phaseHtml = patterns ? `<h2>Heart rate, HRV and sleep by phase</h2><div class="card">
-      <table class="phase-table"><thead><tr><th>Phase</th><th>Rest HR</th><th>HRV</th><th>Sleep</th><th>Eff.</th></tr></thead><tbody>
-      ${patterns.table.map((row) => `<tr><td><i class="phase-dot ${row.phase}"></i>${row.label}</td><td>${show(row.lowHr, (value) => value.toFixed(1))}</td><td>${show(row.hrv, (value) => value.toFixed(0))}</td><td>${show(row.sleepSec, formatDuration)}</td><td>${show(row.efficiency, (value) => `${Math.round(value)}%`)}</td></tr>`).join("")}
-      </tbody></table>${patterns.notes.map((note) => `<p>${escapeHtml(note)}</p>`).join("")}
-      <p class="muted">Averages from nights in cycles where ovulation was confirmed. Sick and ignored nights are left out. Rest HR in bpm, HRV in ms.</p></div>` : "";
-  const symptoms = symptomPatterns(days, today);
-  const symptomHtml = `<h2>Symptom patterns</h2><div class="card">${symptoms.length
-    ? symptoms.slice(0, 8).map((pattern) => `<div class="pattern-row"><b>${symptomEmoji(pattern.name)} ${escapeHtml(pattern.name)}</b><span>${escapeHtml(pattern.text)}</span></div>`).join("")
-    : '<p class="muted">Log how you feel for a couple of cycles. Symptoms that keep landing in the same phase show up here.</p>'}</div>`;
-  const recentSick = Object.keys(days).filter((date) => date > addDays(today, -90) && days[date].autoIgnored);
-  const sickHtml = Object.keys(ouraDays).length ? `<div class="card"><h3>Sick nights</h3><p>In the last 90 days, <b>${recentSick.length}</b> night${recentSick.length === 1 ? " was" : "s were"} left out automatically because Oura's heart rate, HRV, breathing or temperature looked like illness or a very short night.</p><p class="muted">Open any day in the calendar to use a night anyway.</p></div>` : "";
-
-  return `${header("Insights")}${statsHtml}${trustHtml}${sickHtml}${phaseHtml}${symptomHtml}
-    <h2>Temperature this cycle</h2><div class="card">${current ? temperatureChart(days, current, finished[finished.length - 1], today) : '<p class="muted">Log a period start to begin a cycle.</p>'}</div>
-    <h2>Cycle lengths</h2><div class="card">${history.length ? lengthChart(history) : '<p class="muted">No finished cycles yet.</p>'}</div>`;
+  const views = { overview: insightsOverview, body: insightsBody, accuracy: insightsAccuracy };
+  return `${header("Insights")}${segmented("insights", INSIGHT_VIEWS, insightsView)}${segmentBody("insights", (views[insightsView] || insightsOverview)(days, today))}`;
 }
 
-// Draws this cycle, with the previous cycle as a faint line for comparison.
+function insightsOverview(days, today) {
+  const insights = cycleInsights(days, today);
+  const status = dailyStatus(days, today);
+  const { current, finished } = buildCycles(days, today);
+  const history = cycleLengthHistory(days, today);
+  const number = (value) => (value === null || value === undefined ? "–" : value.toFixed(1));
+  const length = Math.round(insights?.averageLength ?? status.prediction?.meanLength ?? 28);
+  const periodDays = Math.max(1, Math.round(insights?.averagePeriodLength ?? 5));
+  const ovulationDay = Math.round(insights?.averageOvulationDay ?? (status.prediction ? status.prediction.meanLength - status.prediction.lutealDays : length - 14));
+
+  const hero = `<div class="hero-card">
+      <div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
+      <div class="hero-card-text">
+        <span class="eyebrow">${insights ? "Your average cycle" : "Getting to know you"}</span>
+        ${insights ? `<div class="hero-number"><b>${insights.averageLength.toFixed(1)}</b><span>days</span></div>
+          <div class="hero-sub">${escapeHtml(insights.regularity)}<br>${insights.shortest === insights.longest ? `${insights.shortest} days each time` : `${insights.shortest} to ${insights.longest} days`}</div>`
+        : `<div class="hero-sub big">Your patterns appear after your first full cycle.</div><div class="hero-sub">${status.cycleDay ? `You're on day ${status.cycleDay}. Keep logging each morning.` : "Log a period start to begin."}</div>`}
+      </div>
+      ${cycleWheel(length, periodDays, ovulationDay, status.cycleDay)}
+      <div class="wheel-legend"><span style="--c:var(--wheel-period)">Period</span><span style="--c:var(--wheel-follicular)">Follicular</span><span style="--c:var(--wheel-fertile)">Fertile</span><span style="--c:var(--wheel-luteal)">Luteal</span></div>
+    </div>`;
+
+  const metric = (label, value, unit, tone) => `<div class="metric" style="--tone:${tone}"><span class="metric-label">${label}</span><b>${value}</b><small>${unit}</small></div>`;
+  const metrics = insights ? `<div class="metrics">
+      ${metric("Period", number(insights.averagePeriodLength), "days on average", "var(--period)")}
+      ${metric("Ovulation", insights.averageOvulationDay === null ? "–" : `Day ${Math.round(insights.averageOvulationDay)}`, "usually", "var(--good)")}
+      ${metric("Luteal phase", number(insights.averageLutealDays), "days after ovulation", "var(--warn)")}
+      ${metric("Ovulation found", insights.ovulationDetectedIn.replace(" of ", "/"), `in ${insights.cycleCount} cycle${insights.cycleCount === 1 ? "" : "s"}`, "var(--accent)")}
+    </div>` : "";
+
+  const patterns = phasePatterns(days, today);
+  const highlight = patterns?.notes[0] ? `<div class="insight-note">${icon("spark")}<p>${escapeHtml(patterns.notes[0])}</p></div>` : "";
+  const next = status.prediction && settings.mode !== "pregnant" ? `<div class="next-up">
+      <div><span>Next period</span><b>${shortDate(status.prediction.nextPeriodStart)}</b></div>
+      <div><span>Fertile window</span><b>${shortDate(status.prediction.fertileStart)} – ${shortDate(status.prediction.fertileEnd)}</b></div></div>` : "";
+
+  return `${hero}${next}${metrics}${highlight}
+    <h2>Temperature this cycle</h2><div class="card chart-card">${current ? temperatureChart(days, current, finished[finished.length - 1], today) : '<p class="muted">Log a period start to begin a cycle.</p>'}</div>
+    <h2>Cycle lengths</h2><div class="card chart-card">${history.length ? lengthChart(history) : '<p class="muted">Your finished cycles will line up here.</p>'}</div>`;
+}
+
+function insightsBody(days, today) {
+  const patterns = phasePatterns(days, today);
+  const hasOura = Object.keys(ouraDays).length > 0;
+  const value = (number, format) => (number === null ? "–" : format(number));
+  const phaseHtml = patterns ? `<h2>Heart, HRV and sleep by phase</h2>
+    <div class="card phase-card"><div class="phase-key"><span></span><span>Rest HR</span><span>HRV</span><span>Sleep</span></div>
+      ${patterns.table.filter((row) => row.lowHr !== null || row.hrv !== null || row.sleepSec !== null).map((row) => `<div class="phase-row" style="--tone:${PHASE_TONES[row.phase]}">
+        <span class="phase-name"><i></i>${row.label}</span>
+        <span><b>${value(row.lowHr, (number) => number.toFixed(1))}</b><small>bpm</small></span>
+        <span><b>${value(row.hrv, (number) => number.toFixed(0))}</b><small>ms</small></span>
+        <span><b>${value(row.sleepSec, formatDuration)}</b><small>${value(row.efficiency, (number) => `${Math.round(number)}% eff.`)}</small></span></div>`).join("")}
+      <p class="muted small-print">Nights from cycles with a confirmed ovulation. Sick and ignored nights are left out.</p></div>
+    ${patterns.notes.map((note) => `<div class="insight-note">${icon("spark")}<p>${escapeHtml(note)}</p></div>`).join("")}`
+    : `<div class="empty-card">${icon("ring")}<b>${hasOura ? "Patterns are on their way" : "See your body through the cycle"}</b><p>${hasOura ? "Heart rate, HRV and sleep by phase show up once a cycle with a confirmed ovulation has Oura nights." : "Connect your Oura ring to compare heart rate, HRV and sleep in each phase."}</p>${hasOura ? "" : '<button class="btn soft" data-go-settings="ring">Connect Oura</button>'}</div>`;
+
+  const symptoms = symptomPatterns(days, today);
+  const symptomHtml = `<h2>Symptom patterns</h2>${symptoms.length
+    ? `<div class="card list-card">${symptoms.slice(0, 8).map((pattern) => `<div class="pattern-row" style="--tone:${PHASE_TONES[pattern.phase] || "var(--accent)"}"><span class="pattern-emoji">${symptomEmoji(pattern.name)}</span><div><b>${escapeHtml(pattern.name)}</b><span>${escapeHtml(pattern.text)}</span></div></div>`).join("")}</div>`
+    : '<div class="card"><p class="muted">Log how you feel for a couple of cycles. Symptoms that keep landing in the same phase show up here.</p></div>'}`;
+
+  const recentSick = Object.keys(days).filter((date) => date > addDays(today, -90) && days[date].autoIgnored);
+  const sickHtml = hasOura ? `<h2>Sick nights</h2><div class="card sick-card"><b class="sick-count">${recentSick.length}</b><p><b>Night${recentSick.length === 1 ? "" : "s"} left out</b> in the last 90 days because they looked like illness or were very short. Open a day in the calendar to use one anyway.</p></div>` : "";
+  return `${phaseHtml}${symptomHtml}${sickHtml}`;
+}
+
+function insightsAccuracy(days, today) {
+  const accuracy = forecastAccuracy(days, today);
+  const audit = safetyAudit(days, today);
+  if (!accuracy && !audit) return '<div class="empty-card">' + icon("check") + '<b>Checks start after your first full cycle</b><p>Natural replays your own history to test its green days and forecasts.</p></div>';
+  const greenShare = audit ? (audit.greenDays / audit.totalDays) * 100 : 0;
+  return `${audit ? `<div class="card accuracy-card ${audit.greenInFertileWindow ? "warn" : "good"}">
+      <span class="eyebrow">Safety check</span>
+      <div class="accuracy-big"><b>${audit.greenInFertileWindow}</b><span>green days that fell in a fertile window</span></div>
+      <div class="split-bar"><i style="width:${greenShare}%"></i></div>
+      <div class="split-labels"><span><i class="dot green"></i>${audit.greenDays} green</span><span><i class="dot red"></i>${audit.redDays} red</span><span>${audit.totalDays} days replayed</span></div>
+      <p class="muted">Natural replays your history day by day with only what it knew then. The goal is zero. This checks the code on your own data, not clinical accuracy.</p></div>` : ""}
+    ${accuracy ? `<div class="card accuracy-card">
+      <span class="eyebrow">Forecast accuracy</span>
+      <div class="accuracy-big"><b>±${accuracy.averageErrorDays.toFixed(1)}</b><span>days off on average, across ${accuracy.cyclesChecked} cycle${accuracy.cyclesChecked === 1 ? "" : "s"}</span></div>
+      <p class="muted">Each cycle's length was forecast using only the cycles before it, then compared with what really happened.</p></div>`
+      : '<div class="card"><p class="muted">Forecast accuracy appears after three finished cycles.</p></div>'}`;
+}
+
+// A smooth line through the points (Catmull-Rom turned into Bézier curves).
+function smoothPath(points) {
+  if (points.length < 2) return "";
+  const at = (index) => points[Math.max(0, Math.min(points.length - 1, index))];
+  const pair = ([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`;
+  let path = `M${pair(points[0])}`;
+  for (let index = 0; index < points.length - 1; index++) {
+    const [p0, p1, p2, p3] = [at(index - 1), at(index), at(index + 1), at(index + 2)];
+    path += ` C${pair([p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6])} ${pair([p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6])} ${pair(p2)}`;
+  }
+  return path;
+}
+
+// This cycle's temperatures in your unit, with the previous cycle as a faint line, period days and the
+// fertile window shaded, and the coverline and ovulation marked once confirmed.
 function temperatureChart(days, cycle, previousCycle, today) {
-  const width = 320, height = 170, pad = 26;
+  const options = temperatureOptions();
+  const inUnit = (temp) => cleanTemperature(temp, options)?.value;
+  const width = 340, height = 200, left = 34, right = 12, top = 18, bottom = 28;
   const totalDays = Math.max(daysBetween(cycle.start, today) + 1, previousCycle ? Math.min(previousCycle.length, 35) : 14, 14);
   const readings = (startDate) => {
     const points = [];
     for (let offset = 0; offset < totalDays; offset++) {
       const day = days[addDays(startDate, offset)];
-      if (typeof day?.temp === "number") points.push({ offset, temp: day.temp, ignored: day.badNight });
+      if (typeof day?.temp === "number") points.push({ offset, value: inUnit(day.temp), ignored: Boolean(day.badNight) });
     }
     return points;
   };
   const points = readings(cycle.start);
   if (!points.length) return '<p class="muted">No temperatures yet this cycle.</p>';
   const ghost = previousCycle ? readings(previousCycle.start).filter((point) => !point.ignored) : [];
-  const temps = [...points, ...ghost].map((point) => point.temp);
-  const low = Math.min(...temps) - 0.1, high = Math.max(...temps) + 0.1;
-  const x = (offset) => pad + (offset / (totalDays - 1)) * (width - 2 * pad);
-  const y = (temp) => height - pad - ((temp - low) / (high - low)) * (height - 2 * pad);
-  const path = (list) => list.map((point) => `${x(point.offset)},${y(point.temp)}`).join(" ");
-  const dots = points.map((point) => `<circle cx="${x(point.offset)}" cy="${y(point.temp)}" r="3.5" fill="${point.ignored ? "var(--muted)" : "var(--accent)"}"/>`).join("");
   const ovulation = cycle.ovulation;
-  const coverline = ovulation ? `<line x1="${pad}" x2="${width - pad}" y1="${y(ovulation.coverline)}" y2="${y(ovulation.coverline)}" stroke="var(--good)" stroke-dasharray="4"/>` : "";
-  const ovulationX = ovulation ? x(daysBetween(cycle.start, ovulation.ovulationDate)) : 0;
-  const ovulationMark = ovulation ? `<line x1="${ovulationX}" x2="${ovulationX}" y1="${pad}" y2="${height - pad}" stroke="var(--good)"/>` : "";
+  const coverline = ovulation ? inUnit(ovulation.coverline) : null;
+  const values = [...points, ...ghost].map((point) => point.value).concat(coverline ?? []);
+  const step = options.unit === "F" ? 0.2 : 0.1;
+  const low = Math.min(...values) - step, high = Math.max(...values) + step;
+  const x = (offset) => left + (offset / (totalDays - 1)) * (width - left - right);
+  const y = (value) => height - bottom - ((value - low) / (high - low)) * (height - top - bottom);
   const kept = points.filter((point) => !point.ignored);
-  const area = kept.length > 1 ? `<polygon fill="url(#temp-fill)" points="${x(kept[0].offset)},${height - pad} ${path(kept)} ${x(kept[kept.length - 1].offset)},${height - pad}"/>` : "";
-  return `<svg class="chart" viewBox="0 0 ${width} ${height}"><defs><linearGradient id="temp-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--accent)" stop-opacity=".35"/><stop offset="1" stop-color="var(--accent)" stop-opacity="0"/></linearGradient></defs>${area}${coverline}${ovulationMark}
-    ${ghost.length ? `<polyline fill="none" stroke="var(--muted)" stroke-opacity=".45" stroke-width="2" points="${path(ghost)}"/>` : ""}
-    <polyline class="draw" pathLength="1" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" points="${path(kept)}"/>${dots}
-    <text x="${pad}" y="${height - 8}">Day 1</text><text x="${width - pad}" y="${height - 8}" text-anchor="end">Day ${totalDays}</text></svg>
-    <p class="muted">${ovulation ? `Ovulation confirmed ${shortDate(ovulation.ovulationDate)} (green line).` : "No temperature shift confirmed yet."}${ghost.length ? " Faint line is your last cycle." : ""} Grey dots are ignored nights.</p>`;
+  const line = smoothPath(kept.map((point) => [x(point.offset), y(point.value)]));
+  const area = kept.length > 1 ? `<path fill="url(#temp-fill)" d="${line} L${x(kept[kept.length - 1].offset).toFixed(1)},${height - bottom} L${x(kept[0].offset).toFixed(1)},${height - bottom} Z"/>` : "";
+  const band = (fromOffset, toOffset, color, opacity) => `<rect x="${x(Math.max(fromOffset - 0.5, 0))}" y="${top}" width="${Math.max(x(Math.min(toOffset + 0.5, totalDays - 1)) - x(Math.max(fromOffset - 0.5, 0)), 2)}" height="${height - top - bottom}" rx="6" fill="${color}" opacity="${opacity}"/>`;
+  let periodEnd = -1;
+  while (days[addDays(cycle.start, periodEnd + 1)]?.period) periodEnd++;
+  const ovulationOffset = ovulation ? daysBetween(cycle.start, ovulation.ovulationDate) : null;
+  const bands = (periodEnd >= 0 ? band(0, periodEnd, "var(--period)", 0.13) : "") + (ovulationOffset !== null ? band(ovulationOffset - 5, ovulationOffset + 1, "var(--bad)", 0.08) : "");
+  const todayOffset = daysBetween(cycle.start, today);
+  const dots = points.map((point) => point.ignored
+    ? `<circle cx="${x(point.offset)}" cy="${y(point.value)}" r="3" fill="none" stroke="var(--muted)" stroke-width="1.5"/>`
+    : `<circle cx="${x(point.offset)}" cy="${y(point.value)}" r="${point.offset === todayOffset ? 5 : 2.6}" class="${point.offset === todayOffset ? "today-dot" : ""}" fill="${point.offset === todayOffset ? "var(--ink)" : "var(--accent)"}"/>`).join("");
+  const label = (value) => `${value.toFixed(1)}°`;
+  const gridLines = [high - step, (high + low) / 2, low + step].map((value) => `<line x1="${left}" x2="${width - right}" y1="${y(value)}" y2="${y(value)}" class="grid-line"/><text x="${left - 6}" y="${y(value) + 3}" text-anchor="end">${label(value)}</text>`).join("");
+  const coverlineHtml = coverline !== null ? `<line x1="${left}" x2="${width - right}" y1="${y(coverline)}" y2="${y(coverline)}" stroke="var(--good)" stroke-width="1.4" stroke-dasharray="4 4"/>` : "";
+  const ovulationHtml = ovulationOffset !== null ? `<line x1="${x(ovulationOffset)}" x2="${x(ovulationOffset)}" y1="${top}" y2="${height - bottom}" stroke="var(--good)" stroke-width="1.4"/><g class="ov-tag"><rect x="${x(ovulationOffset) - 30}" y="${top - 14}" width="60" height="17" rx="8.5" fill="var(--good)"/><text x="${x(ovulationOffset)}" y="${top - 2}" text-anchor="middle">Ovulation</text></g>` : "";
+  const latest = kept[kept.length - 1];
+  return `<div class="chart-head"><div><b>${latest ? formatTemp(days[addDays(cycle.start, latest.offset)].temp) : "–"}</b><span>${latest?.offset === todayOffset ? "this morning" : `on cycle day ${latest ? latest.offset + 1 : "–"}`}</span></div>
+      <span class="chart-chip ${ovulation ? "good" : ""}">${ovulation ? `Ovulated ${shortDate(ovulation.ovulationDate)}` : "Shift not confirmed yet"}</span></div>
+    <svg class="chart" viewBox="0 0 ${width} ${height}"><defs>
+      <linearGradient id="temp-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--accent)" stop-opacity=".32"/><stop offset="1" stop-color="var(--accent)" stop-opacity="0"/></linearGradient>
+      <linearGradient id="temp-line" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--accent)"/><stop offset="1" stop-color="var(--accent-2)"/></linearGradient></defs>
+      ${bands}${gridLines}${area}${coverlineHtml}${ovulationHtml}
+      ${ghost.length > 1 ? `<path fill="none" stroke="var(--muted)" stroke-opacity=".4" stroke-width="1.6" stroke-dasharray="2 4" stroke-linecap="round" d="${smoothPath(ghost.map((point) => [x(point.offset), y(point.value)]))}"/>` : ""}
+      <path class="draw" pathLength="1" fill="none" stroke="url(#temp-line)" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" d="${line}"/>${dots}
+      <text x="${left}" y="${height - 8}">Day 1</text><text x="${width - right}" y="${height - 8}" text-anchor="end">Day ${totalDays}</text></svg>
+    <div class="chart-legend"><span><i class="lg-line"></i>This cycle</span>${ghost.length ? '<span><i class="lg-ghost"></i>Last cycle</span>' : ""}${periodEnd >= 0 ? '<span><i class="lg-band period"></i>Period</span>' : ""}${ovulation ? '<span><i class="lg-band fertile"></i>Fertile</span><span><i class="lg-dash"></i>Coverline</span>' : ""}${points.some((point) => point.ignored) ? '<span><i class="lg-ring"></i>Ignored</span>' : ""}</div>`;
 }
 
 function lengthChart(history) {
   const recent = history.slice(-12);
-  const width = 320, height = 150, gap = 6;
+  const width = 340, height = 170, gap = 8, top = 22, bottom = 22;
+  const average = recent.reduce((sum, cycle) => sum + cycle.length, 0) / recent.length;
   const maxLength = Math.max(...recent.map((cycle) => cycle.length), 35);
-  const barWidth = Math.min((width - gap * (recent.length + 1)) / recent.length, 34);
+  const barWidth = Math.min((width - gap * (recent.length + 1)) / recent.length, 30);
   const leftEdge = (width - (barWidth * recent.length + gap * (recent.length - 1))) / 2;
+  const barTop = (length) => height - bottom - (length / maxLength) * (height - top - bottom);
   const bars = recent.map((cycle, index) => {
-    const barHeight = (cycle.length / maxLength) * (height - 34);
     const barX = leftEdge + index * (barWidth + gap);
-    return `<rect x="${barX}" y="${height - 18 - barHeight}" width="${barWidth}" height="${barHeight}" fill="var(--accent)" rx="5" class="bar" style="animation-delay:${index * 0.04}s"/><text x="${barX + barWidth / 2}" y="${height - 5}" text-anchor="middle">${cycle.length}</text>`;
+    const isLast = index === recent.length - 1;
+    return `<rect x="${barX}" y="${barTop(cycle.length)}" width="${barWidth}" height="${height - bottom - barTop(cycle.length)}" fill="url(#bar-fill)" opacity="${isLast ? 1 : 0.5}" rx="${Math.min(9, barWidth / 2)}" class="bar" style="animation-delay:${index * 0.045}s"/>
+      <text x="${barX + barWidth / 2}" y="${barTop(cycle.length) - 6}" text-anchor="middle" class="${isLast ? "bar-label strong" : "bar-label"}">${cycle.length}</text>
+      <text x="${barX + barWidth / 2}" y="${height - 6}" text-anchor="middle">${prettyDate(cycle.start, { month: "narrow" })}</text>`;
   }).join("");
-  return `<svg class="chart" viewBox="0 0 ${width} ${height}">${bars}</svg>`;
+  const averageY = barTop(average);
+  return `<div class="chart-head"><div><b>${average.toFixed(1)} days</b><span>average of the last ${recent.length}</span></div></div>
+    <svg class="chart" viewBox="0 0 ${width} ${height}"><defs><linearGradient id="bar-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--accent-2)"/><stop offset="1" stop-color="var(--accent)"/></linearGradient></defs>
+      ${bars}<line x1="8" x2="${width - 8}" y1="${averageY}" y2="${averageY}" stroke="var(--ink)" stroke-opacity=".35" stroke-width="1.2" stroke-dasharray="3 5"/></svg>`;
 }
 
 // "20261219153909" -> "Dec 19, 15:39", the time this version was published.
 const versionLabel = (version) => /^\d{12}/.test(version)
   ? `${shortDate(`${version.slice(0, 4)}-${version.slice(4, 6)}-${version.slice(6, 8)}`)}, ${version.slice(8, 10)}:${version.slice(10, 12)}` : `v${version}`;
 
+// ---- Settings: General, Doctor report, Ring & partner ----
+
+const MODES = [
+  { id: "tracking", label: "Tracking", text: "Phases, temperature and body signals", icon: "orbit", tone: "var(--accent)" },
+  { id: "conceive", label: "Trying to conceive", text: "Spot your most fertile days", icon: "heart", tone: "var(--period)" },
+  { id: "birth_control", label: "Birth control", text: "Clear green and red days", icon: "shield", tone: "var(--good)" },
+  { id: "pregnant", label: "Pregnant", text: "Week by week, with a due date", icon: "bloom", tone: "var(--accent-2)" },
+];
+const modeOf = (id) => MODES.find((mode) => mode.id === id) || MODES[0];
+
 function renderSettings() {
-  const ouraNights = Object.keys(ouraDays).length;
-  const row = (id, iconName, label, value = "") => `<button class="row" id="${id}"><div class="icon">${icon(iconName)}</div><div class="grow">${label}</div><div class="value">${value}</div><span class="chevron">›</span></button>`;
-  return `${header("Settings")}
-    <h2>Look</h2>
-    <div class="swatches">${THEMES.map(([id, label, color]) => `<button class="swatch ${settings.theme === id ? "on" : ""}" data-theme-choice="${id}"><span style="background:${color}"></span>${label}</button>`).join("")}</div>
-    <h2>Cycle</h2><div class="group">${row("open-mode", "heart", "Purpose", MODE_LABELS[settings.mode])}</div>
-    <h2>Temperature</h2><div class="group">${row("open-temp", "thermo", "Unit and baseline", `°${temperatureOptions().unit}, ${formatTemp(0)}`)}</div>
-    <h2>Connections</h2><div class="group">${row("open-oura", "ring", "Oura ring", ouraNights ? `${ouraNights} nights` : "Not connected")}${row("open-partner", "share", "Partner view")}</div>
-    <h2>Backup</h2><div class="group">${row("open-backup", "cloud", "Automatic backup", backupConfigured() ? (settings.lastBackupAt ? `Saved ${backupLabel(settings.lastBackupAt)}` : "On") : "Needs Oura worker")}${row("open-restore", "cloud", "Restore backup")}</div>
-    <h2>Data</h2><div class="group">${row("open-report", "report", "Doctor report")}${row("data-export", "disk", "Export backup")}
-    <label class="row"><div class="icon">${icon("disk")}</div><div class="grow">Import backup</div><input type="file" id="data-import" accept="application/json" hidden></label></div>
-    <h2>App</h2><div class="group">${row("update-app", "disk", "Update app", loadedVersion ? versionLabel(loadedVersion) : "")}</div>
+  const views = { general: settingsGeneral, report: settingsReport, ring: settingsRing };
+  return `${header("Settings")}${segmented("settings", SETTINGS_VIEWS, settingsView)}${segmentBody("settings", (views[settingsView] || settingsGeneral)())}`;
+}
+
+// One settings row. tone colors its icon; a row with a switch toggles in place, the rest open a sheet.
+const settingsRow = ({ id, iconName, tone, label, value = "", detail = "", toggle = null }) =>
+  `<div class="row set-row" role="button" tabindex="0" id="${id}" style="--tone:${tone}"><div class="icon">${icon(iconName)}</div>
+    <div class="grow"><span class="row-label">${label}</span>${detail ? `<small>${detail}</small>` : ""}</div>
+    ${toggle ? `<button class="switch ${toggle.on ? "on" : ""}" id="${toggle.id}" role="switch" aria-checked="${toggle.on}" aria-label="${label}"><i></i></button>` : `<div class="value">${value}</div><span class="chevron">›</span>`}</div>`;
+
+function settingsGeneral() {
+  const options = temperatureOptions();
+  const mode = modeOf(settings.mode);
+  const backupDetail = !backupConfigured() ? "Needs your Oura worker" : settings.lastBackupAt ? `Saved ${backupLabel(settings.lastBackupAt)}` : "Not saved yet";
+  return `<h2>Appearance</h2>
+    <div class="themes">${THEMES.map(([id, label, color]) => `<button class="theme ${settings.theme === id ? "on" : ""}" data-theme-choice="${id}" aria-label="${label} theme"><span class="theme-dot" style="background:${color}">${icon("check")}</span>${label}</button>`).join("")}</div>
+    <h2>Your cycle</h2><div class="group">
+      ${settingsRow({ id: "open-mode", iconName: mode.icon, tone: mode.tone, label: "Purpose", value: mode.label })}
+      ${settingsRow({ id: "open-temp", iconName: "thermo", tone: "var(--warn)", label: "Temperature", value: `°${options.unit} · ${formatTemp(0)}` })}
+    </div>
+    <h2>Backup and data</h2><div class="group">
+      ${settingsRow({ id: "open-backup", iconName: "cloud", tone: "var(--accent)", label: "Automatic backup", detail: backupDetail, toggle: backupConfigured() ? { id: "backup-switch", on: settings.autoBackup } : null })}
+      ${settingsRow({ id: "open-restore", iconName: "restore", tone: "var(--good)", label: "Restore backup" })}
+      ${settingsRow({ id: "data-export", iconName: "share", tone: "var(--accent-2)", label: "Save a backup file" })}
+      <label class="row set-row" style="--tone:var(--muted)"><div class="icon">${icon("disk")}</div><div class="grow"><span class="row-label">Open a backup file</span></div><span class="chevron">›</span><input type="file" id="data-import" accept="application/json,.json" hidden></label>
+    </div>
+    <h2>App</h2><div class="group">
+      ${settingsRow({ id: "update-app", iconName: "sync", tone: "var(--muted)", label: "Check for updates", value: loadedVersion ? versionLabel(loadedVersion) : "" })}
+    </div>
     <p class="muted footnote">Your log lives on this phone. The automatic backup is encrypted on the phone before it goes to your own Oura worker, and never to GitHub. Natural is not a medical device and is not clinically proven.</p>`;
+}
+
+// ---- Doctor report ----
+
+function periodLength(days, start) {
+  let length = 0;
+  while (days[addDays(start, length)]?.period) length++;
+  return length;
+}
+
+function reportData() {
+  const days = mergedDays();
+  const today = todayIso();
+  const insights = cycleInsights(days, today);
+  const { finished, current } = buildCycles(days, today);
+  const cycles = finished.slice(-12).reverse().map((cycle) => ({
+    start: cycle.start, length: cycle.length, period: periodLength(days, cycle.start),
+    ovulationDay: cycle.ovulation && cycle.ovulationPlausible ? cycle.ovulationDay : null,
+    luteal: cycle.ovulation && cycle.ovulationPlausible ? cycle.lutealDays : null,
+  }));
+  const since = addDays(today, -180);
+  const tally = {};
+  for (const [date, day] of Object.entries(days)) if (date >= since) for (const name of day.symptoms || []) tally[name] = (tally[name] || 0) + 1;
+  const symptoms = Object.entries(tally).sort((a, b) => b[1] - a[1]).slice(0, 8);
+  const sex = Object.entries(days).filter(([date, day]) => date >= addDays(today, -30) && day.sex).length;
+  return { today, insights, cycles, current, symptoms, sex, positiveTests: Object.values(days).filter((day) => day.pregnancyTest === "positive").length };
+}
+
+function reportText(data = reportData()) {
+  const { today, insights, cycles, current, symptoms } = data;
+  if (!insights) return "Not enough data yet. Log at least one full cycle.";
+  const lines = [
+    `Cycle summary as of ${today}`,
+    `Cycles tracked: ${insights.cycleCount}${current ? ` (current cycle started ${current.start})` : ""}`,
+    `Average cycle length: ${insights.averageLength.toFixed(1)} days (shortest ${insights.shortest}, longest ${insights.longest}), ${insights.regularity.toLowerCase()}`,
+    `Average period length: ${insights.averagePeriodLength.toFixed(1)} days`,
+  ];
+  if (insights.averageLutealDays !== null) lines.push(`Average luteal phase: ${insights.averageLutealDays.toFixed(1)} days (ovulation found in ${insights.ovulationDetectedIn} cycles)`);
+  if (insights.averageOvulationDay !== null) lines.push(`Usual ovulation: cycle day ${Math.round(insights.averageOvulationDay)}`);
+  lines.push("", "Recent cycles (start, length, period, ovulation day, luteal phase):");
+  cycles.forEach((cycle) => lines.push(`${cycle.start}: ${cycle.length} days, period ${cycle.period}, ovulation ${cycle.ovulationDay ? `day ${cycle.ovulationDay}` : "not confirmed"}, luteal ${cycle.luteal ?? "–"}`));
+  if (symptoms.length) lines.push("", `Most logged symptoms (last 6 months): ${symptoms.map(([name, count]) => `${name} (${count})`).join(", ")}`);
+  lines.push("", "Source: self-tracked waking temperature, Oura ring nights and logs. Not a medical device.");
+  return lines.join("\n");
+}
+
+function settingsReport() {
+  const data = reportData();
+  const { insights, cycles, symptoms } = data;
+  if (!insights) return `<div class="empty-card">${icon("report")}<b>Your report builds itself</b><p>After your first full cycle, a clean summary for your doctor appears here, ready to share.</p></div>`;
+  const number = (value) => (value === null ? "–" : value.toFixed(1));
+  const fact = (label, value) => `<div class="fact"><span>${label}</span><b>${value}</b></div>`;
+  return `<div class="card report-card">
+      <div class="report-head"><div><span class="eyebrow">Cycle summary</span><b>${insights.cycleCount} cycle${insights.cycleCount === 1 ? "" : "s"} tracked</b></div><span class="muted">${prettyDate(data.today, { month: "short", day: "numeric", year: "numeric" })}</span></div>
+      <div class="facts">${fact("Average cycle", `${number(insights.averageLength)} days`)}${fact("Range", `${insights.shortest}–${insights.longest} days`)}${fact("Regularity", insights.regularity)}
+        ${fact("Average period", `${number(insights.averagePeriodLength)} days`)}${fact("Luteal phase", insights.averageLutealDays === null ? "–" : `${number(insights.averageLutealDays)} days`)}${fact("Usual ovulation", insights.averageOvulationDay === null ? "–" : `Day ${Math.round(insights.averageOvulationDay)}`)}</div>
+    </div>
+    <h2>Recent cycles</h2>
+    <div class="card cycle-table"><div class="ct-row ct-head"><span>Started</span><span>Length</span><span>Period</span><span>Ovulation</span><span>Luteal</span></div>
+      ${cycles.map((cycle) => `<div class="ct-row"><span>${prettyDate(cycle.start, { month: "short", day: "numeric" })}</span><span><b>${cycle.length}</b></span><span>${cycle.period}</span><span>${cycle.ovulationDay ? `Day ${cycle.ovulationDay}` : "–"}</span><span>${cycle.luteal ?? "–"}</span></div>`).join("")}</div>
+    ${symptoms.length ? `<h2>Most logged, last 6 months</h2><div class="chips report-symptoms">${symptoms.map(([name, count]) => `<span class="tag">${symptomEmoji(name)} ${escapeHtml(name)} <b>${count}</b></span>`).join("")}</div>` : ""}
+    <div class="action-pair"><button class="btn" id="report-share">${icon("share")}<span>Share summary</span></button><button class="btn soft" id="report-copy">Copy</button></div>
+    <button class="btn soft" id="report-csv">${icon("disk")}<span>Every daily entry (CSV)</span></button>
+    <p class="muted footnote">Self-tracked data. Natural is not a medical device.</p>`;
+}
+
+// ---- Oura ring and partner view ----
+
+function settingsRing() {
+  const nights = Object.keys(ouraDays).sort();
+  const connected = backupConfigured();
+  const status = dailyStatus(mergedDays(), todayIso());
+  const wording = describeStatus(status, settings.mode);
+  const lastNight = nights[nights.length - 1];
+  return `<div class="card ring-card ${connected ? "connected" : ""}">
+      <div class="oura-art" aria-hidden="true"><span></span></div>
+      <div class="ring-card-text"><span class="eyebrow">Oura ring</span><b>${connected ? "Connected" : "Not connected"}</b>
+        <span class="muted">${nights.length ? `${nights.length} nights on this phone · latest ${shortDate(lastNight)}` : "Temperature, heart rate, HRV and sleep sync each morning."}</span>
+        ${settings.lastSyncAt ? `<span class="muted">Last synced ${backupLabel(settings.lastSyncAt)}</span>` : ""}</div>
+    </div>
+    <div class="action-pair">${connected ? `<button class="btn" id="ring-sync">${icon("sync")}<span>Sync now</span></button>` : ""}<button class="btn ${connected ? "soft" : ""}" id="open-oura">${connected ? "Connection" : "Connect Oura"}</button></div>
+    <h2>Partner view</h2>
+    <div class="card partner-card ${status.color}">
+      <div class="partner-preview"><span class="partner-dot"></span><div><b>${escapeHtml(wording.headline)}</b><span>What your partner sees today</span></div></div>
+      <p class="muted">A read-only snapshot of today's color. No temperatures, logs or notes are included. Share again whenever you want them to see a new day.</p>
+      <div class="action-pair"><button class="btn" id="partner-share">${icon("share")}<span>Share link</span></button><button class="btn soft" id="partner-copy">Copy</button></div>
+    </div>`;
+}
+
+// Opens the phone's share sheet, or falls back to copying (or downloading a file) where sharing isn't available.
+async function shareOrCopy({ title, text, url }, button) {
+  try {
+    if (navigator.share) { await navigator.share({ title, text, url }); return; }
+  } catch (error) { if (error.name === "AbortError") return; }
+  await copyText(url || text, button);
+}
+
+async function copyText(text, button) {
+  try {
+    await navigator.clipboard.writeText(text);
+    if (button) { const label = button.querySelector("span") || button; const before = label.textContent; label.textContent = "Copied ✓"; setTimeout(() => { label.textContent = before; }, 1600); }
+    haptic();
+  } catch { toast("Couldn't copy. Try Share instead"); }
+}
+
+async function saveFile(blob, filename) {
+  const file = new File([blob], filename, { type: blob.type });
+  try {
+    if (navigator.canShare?.({ files: [file] })) { await navigator.share({ files: [file], title: filename }); return; }
+  } catch (error) { if (error.name === "AbortError") return; }
+  const url = URL.createObjectURL(blob);
+  Object.assign(document.createElement("a"), { href: url, download: filename }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+function goToSettings(view) {
+  settingsView = view;
+  if (currentTab === "settings") { closeSheet(); closeDrawer(); render(); window.scrollTo({ top: 0, behavior: "smooth" }); }
+  else goTo("settings");
 }
 
 // ---- Side menu ----
@@ -546,9 +843,8 @@ function renderSettings() {
 const DRAWER_ITEMS = [
   { tab: "today", label: "Today", color: "var(--accent)" }, { tab: "calendar", label: "Calendar", color: "var(--period)" },
   { tab: "insights", label: "Insights", color: "var(--good)" }, { tab: "settings", label: "Settings", color: "var(--muted)" },
-  { action: "stats", label: "Cycle stats", icon: "stats", color: "var(--good)" },
-  { action: "report", label: "Doctor report", icon: "report", color: "var(--warn)" }, { action: "oura", label: "Oura ring", icon: "ring", color: "var(--accent)" },
-  { action: "partner", label: "Partner view", icon: "share", color: "var(--period)" }, { action: "mode", label: "Purpose", icon: "heart", color: "var(--bad)" },
+  { action: "report", label: "Doctor report", icon: "report", color: "var(--warn)" }, { action: "ring", label: "Ring & partner", icon: "ring", color: "var(--accent)" },
+  { action: "mode", label: "Purpose", icon: "heart", color: "var(--bad)" },
 ];
 
 function buildDrawer() {
@@ -687,7 +983,7 @@ function openLogSheet(date) {
       const groupValue = (name) => sheet.querySelector(`[data-group="${name}"].on`)?.dataset.value;
       const tempText = sheet.querySelector("#log-temp").value.replace(",", ".").trim();
       const temp = tempText === "" || Number.isNaN(Number(tempText)) ? undefined : Number(tempText);
-      manualDays[date] = JSON.parse(JSON.stringify({
+      const entry = JSON.parse(JSON.stringify({
         temp,
         period: isOn('[data-toggle="period"]') || undefined,
         badNight: isOn('[data-toggle="badNight"]') || undefined,
@@ -696,6 +992,9 @@ function openLogSheet(date) {
         symptoms: [...sheet.querySelectorAll("[data-symptom].on")].map((element) => element.dataset.symptom),
         notes: sheet.querySelector("#log-notes").value.trim() || undefined,
       }));
+      if (!entry.symptoms.length) delete entry.symptoms;
+      // A day with nothing left on it is removed, so it doesn't linger as an empty "Note" in recent entries.
+      if (Object.keys(entry).length) manualDays[date] = entry; else delete manualDays[date];
       save("days", manualDays);
       haptic();
       closeSheet();
@@ -761,33 +1060,29 @@ function openWhySheet() {
     <p class="muted footnote">Every number comes from published research (Sensiplan, Wilcox 1995, Bull 2019). Natural is not clinically validated.</p>`);
 }
 
-// ---- Cycle stats (header shortcut) ----
-
-function openStatsSheet() {
-  const days = mergedDays();
-  const today = todayIso();
-  const insights = cycleInsights(days, today);
-  const status = dailyStatus(days, today);
-  const number = (value, digits = 1) => (value === null || value === undefined ? "–" : value.toFixed(digits));
-  const stat = (value, label, color) => `<div class="stat" style="--c:${color}"><b>${value}</b><span>${label}</span></div>`;
-  const patterns = phasePatterns(days, today);
-  openSheet(`<h3>Cycle stats</h3>
-    ${status.cycleDay ? `<p class="muted">Cycle day ${status.cycleDay}${status.prediction ? `, next period around ${shortDate(status.prediction.nextPeriodStart)}` : ""}.</p>` : ""}
-    ${insights ? `<div class="stats">${stat(number(insights.averageLength), "Avg cycle (days)", "var(--accent)")}${stat(`${insights.shortest}–${insights.longest}`, "Range (days)", "var(--good)")}
-      ${stat(number(insights.averagePeriodLength), "Avg period (days)", "var(--period)")}${stat(number(insights.averageLutealDays), "Luteal phase (days)", "var(--warn)")}
-      ${stat(insights.averageOvulationDay === null ? "–" : `Day ${Math.round(insights.averageOvulationDay)}`, "Usual ovulation", "var(--accent)")}${stat(insights.regularity, "Regularity", "var(--good)")}</div>`
-      : '<p class="muted">Stats appear after your first finished cycle.</p>'}
-    ${patterns?.notes.length ? `<div class="card">${patterns.notes.map((note) => `<p>${escapeHtml(note)}</p>`).join("")}</div>` : ""}
-    <button class="btn soft" id="stats-more">All insights</button>`, (sheet) => sheet.querySelector("#stats-more").addEventListener("click", () => goTo("insights")));
-}
+// ---- Purpose picker: one card per mode; the tapped card lights up, then the sheet closes ----
 
 function openModeSheet() {
-  openSheet(`<h3>Purpose</h3><p class="muted">Changes the wording. The cycle logic is the same in every mode.</p>
-    <div class="stack">${Object.entries(MODE_LABELS).map(([id, label]) => `<button class="row" data-mode="${id}"><div class="grow">${label}</div>${settings.mode === id ? "✓" : ""}</button>`).join("")}</div>
-    <p class="warning">Birth control mode is not clinically validated. Do not rely on it alone.</p>`, (sheet) => {
+  openSheet(`<h3>Purpose</h3>
+    <div class="mode-list">${MODES.map((mode, index) => `<button class="mode-card ${settings.mode === mode.id ? "on" : ""}" data-mode="${mode.id}" style="--tone:${mode.tone};animation-delay:${0.04 + index * 0.05}s" aria-pressed="${settings.mode === mode.id}">
+      <span class="mode-icon">${icon(mode.icon)}</span><span class="mode-text"><b>${mode.label}</b><small>${mode.text}</small></span><span class="mode-radio">${icon("check")}</span></button>`).join("")}</div>`, (sheet) => {
+    let chosen = false;
     sheet.querySelectorAll("[data-mode]").forEach((button) => button.addEventListener("click", () => {
-      if (button.dataset.mode === "pregnant") return openPregnancySheet();
-      settings.mode = button.dataset.mode; save("settings", settings); closeSheet(); render();
+      if (chosen) return;
+      chosen = true;
+      haptic();
+      const id = button.dataset.mode;
+      sheet.querySelectorAll("[data-mode]").forEach((other) => { other.classList.toggle("on", other === button); other.setAttribute("aria-pressed", other === button); });
+      button.classList.add("chosen");
+      setTimeout(() => {
+        if (id === "pregnant") return openPregnancySheet();
+        const changed = settings.mode !== id;
+        settings.mode = id;
+        save("settings", settings);
+        closeSheet();
+        render();
+        if (changed) toast(`Purpose: ${modeOf(id).label}`);
+      }, 360);
     }));
   });
 }
@@ -845,44 +1140,6 @@ function openTemperatureSheet() {
   });
 }
 
-function openPartnerSheet() {
-  const link = partnerLinkFor(dailyStatus(mergedDays(), todayIso()));
-  openSheet(`<h3>Partner view</h3><p class="muted">A read-only snapshot of today's status. No temperatures or logs are included. Share again to refresh it.</p>
-    <div class="stack"><input type="text" readonly id="partner-link" value="${escapeHtml(link)}"><button class="btn" id="partner-copy">Copy link</button></div>`, (sheet) => {
-    sheet.querySelector("#partner-copy").addEventListener("click", async () => {
-      await navigator.clipboard?.writeText(link);
-      sheet.querySelector("#partner-copy").textContent = "Copied ✓";
-    });
-  });
-}
-
-function reportText() {
-  const today = todayIso();
-  const insights = cycleInsights(mergedDays(), today);
-  if (!insights) return "Not enough data yet. Log at least one full cycle.";
-  const lines = [
-    `Cycle summary as of ${today}`,
-    `Cycles tracked: ${insights.cycleCount}`,
-    `Average cycle length: ${insights.averageLength.toFixed(1)} days (shortest ${insights.shortest}, longest ${insights.longest}), ${insights.regularity.toLowerCase()}`,
-    `Average period length: ${insights.averagePeriodLength.toFixed(1)} days`,
-  ];
-  if (insights.averageLutealDays !== null) lines.push(`Average luteal phase: ${insights.averageLutealDays.toFixed(1)} days (ovulation found in ${insights.ovulationDetectedIn} cycles)`);
-  lines.push("Source: self-tracked temperature and logs. Not a medical device.");
-  return lines.join("\n");
-}
-
-function openReportSheet() {
-  openSheet(`<h3>Doctor report</h3><p class="muted">A plain summary to show or send. The CSV has every daily entry.</p>
-    <div class="card" style="white-space:pre-wrap">${escapeHtml(reportText())}</div>
-    <div class="stack"><button class="btn" id="report-copy">Copy summary</button><button class="btn soft" id="report-csv">Download CSV</button></div>`, (sheet) => {
-    sheet.querySelector("#report-copy").addEventListener("click", async () => { await navigator.clipboard?.writeText(reportText()); sheet.querySelector("#report-copy").textContent = "Copied ✓"; });
-    sheet.querySelector("#report-csv").addEventListener("click", () => {
-      const file = new Blob([toCsv(mergedDays())], { type: "text/csv" });
-      Object.assign(document.createElement("a"), { href: URL.createObjectURL(file), download: `natural-${todayIso()}.csv` }).click();
-    });
-  });
-}
-
 function partnerLinkFor(status) {
   const snapshot = { color: status.color, date: todayIso(), mode: settings.mode, fertility: status.fertility };
   return `${location.origin}${location.pathname}#partner=${btoa(JSON.stringify(snapshot))}`;
@@ -907,6 +1164,7 @@ function render() {
     animateRing(true);
     return;
   }
+  document.querySelector("nav").hidden = false;
   glowTone = "";
   app.innerHTML = { today: renderToday, calendar: renderCalendar, insights: renderInsights, settings: renderSettings }[currentTab]();
   document.body.dataset.glow = glowTone;
@@ -915,6 +1173,9 @@ function render() {
   document.querySelector("nav").style.setProperty("--tab-index", tabs.findIndex((button) => button.dataset.tab === currentTab));
   app.classList.toggle("entering", enteringTab);
   monthSlide = "";
+  // Reading the width makes the browser lay out the old position first, so the highlight glides to the new one.
+  if (segmentMove) document.querySelectorAll("[data-segmented]").forEach((control) => { void control.offsetWidth; control.style.setProperty("--index", control.dataset.index); });
+  segmentMove = null;
   bindHandlers();
   animateRing(enteringTab);
   enteringTab = false;
@@ -966,11 +1227,37 @@ function bindHandlers() {
   on("month-prev", "click", () => changeMonth(-1));
   on("month-next", "click", () => changeMonth(1));
   on("month-today", "click", () => changeMonth(0));
-  on("open-mode", "click", openModeSheet);
+  on("open-mode", "click", () => { lightTouch(); openModeSheet(); });
   on("open-oura", "click", openOuraSheet);
-  on("open-partner", "click", openPartnerSheet);
-  on("open-report", "click", openReportSheet);
-  on("open-stats", "click", () => { lightTouch(); openStatsSheet(); });
+  on("open-stats", "click", () => { lightTouch(); goTo("insights"); });
+  document.querySelectorAll("[data-seg]").forEach((element) => element.addEventListener("click", () => chooseSegment(element)));
+  document.querySelectorAll("[data-go-settings]").forEach((element) => element.addEventListener("click", () => { lightTouch(); goToSettings(element.dataset.goSettings); }));
+  // Rows are role="button" divs (one holds a switch), so Enter and Space work as on a real button.
+  document.querySelectorAll(".set-row[role=button]").forEach((element) => element.addEventListener("keydown", (event) => {
+    if ((event.key === "Enter" || event.key === " ") && event.target === element) { event.preventDefault(); element.click(); }
+  }));
+  on("backup-switch", "click", (event) => {
+    event.stopPropagation();
+    lightTouch();
+    settings.autoBackup = !settings.autoBackup;
+    save("settings", settings);
+    event.currentTarget.classList.toggle("on", settings.autoBackup);
+    event.currentTarget.setAttribute("aria-checked", settings.autoBackup);
+    toast(settings.autoBackup ? "Automatic backup on" : "Automatic backup off");
+    if (settings.autoBackup) scheduleBackup();
+  });
+  on("report-share", "click", (event) => shareOrCopy({ title: "Cycle summary", text: reportText() }, event.currentTarget));
+  on("report-copy", "click", (event) => copyText(reportText(), event.currentTarget));
+  on("report-csv", "click", () => saveFile(new Blob([toCsv(mergedDays())], { type: "text/csv" }), `natural-${todayIso()}.csv`));
+  on("ring-sync", "click", async (event) => {
+    const button = event.currentTarget;
+    if (button.classList.contains("busy")) return;
+    lightTouch();
+    button.classList.add("busy");
+    await refreshFromOura();
+  });
+  on("partner-share", "click", (event) => shareOrCopy({ title: "Natural", text: "Today's status", url: partnerLinkFor(dailyStatus(mergedDays(), todayIso())) }, event.currentTarget));
+  on("partner-copy", "click", (event) => copyText(partnerLinkFor(dailyStatus(mergedDays(), todayIso())), event.currentTarget));
   on("open-why", "click", () => { lightTouch(); openWhySheet(); });
   on("open-why-row", "click", () => { lightTouch(); openWhySheet(); });
   on("open-temp", "click", openTemperatureSheet);
@@ -1012,15 +1299,23 @@ function quickToggle(field) {
   const entry = { ...manualDays[today] };
   if (field === "period") entry.period = entry.period ? undefined : true;
   if (field === "lhTest") entry.lhTest = entry.lhTest === "positive" ? undefined : "positive";
-  manualDays[today] = JSON.parse(JSON.stringify(entry));
+  const cleaned = JSON.parse(JSON.stringify(entry));
+  if (Object.keys(cleaned).length) manualDays[today] = cleaned; else delete manualDays[today];
   save("days", manualDays);
   render();
 }
 
 async function fetchOuraRange(start, end) {
-  const response = await fetch(`${settings.workerUrl}/temps?start=${start}&end=${end}`, { headers: { Authorization: `Bearer ${settings.appSecret}` } });
-  const body = await response.json();
-  if (!response.ok) throw new Error(body.error || response.status);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25000);
+  let response;
+  try {
+    response = await fetch(`${settings.workerUrl}/temps?start=${start}&end=${end}`, { headers: { Authorization: `Bearer ${settings.appSecret}` }, signal: controller.signal });
+  } catch (error) {
+    throw new Error(navigator.onLine === false ? "you're offline" : error.name === "AbortError" ? "your worker took too long to answer" : "couldn't reach your worker");
+  } finally { clearTimeout(timer); }
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(response.status === 401 ? "the app secret doesn't match" : body.error || `worker answered ${response.status}`);
   return body;
 }
 
@@ -1041,30 +1336,41 @@ async function fetchOura() {
 
 async function syncOura() {
   settings.workerUrl = document.getElementById("set-worker").value.trim().replace(/\/$/, "");
-  settings.appSecret = document.getElementById("set-secret").value;
+  settings.appSecret = document.getElementById("set-secret").value.trim();
   save("settings", settings);
   const message = document.getElementById("sync-message");
+  if (!settings.workerUrl || !settings.appSecret) { message.textContent = "Add the worker address and app secret first."; return; }
+  if (!/^https:\/\//.test(settings.workerUrl)) { message.textContent = "The worker address should start with https://"; return; }
   message.textContent = "Syncing...";
   try {
     ouraDays = await fetchOura();
     save("oura", ouraDays);
+    rememberSync();
     message.textContent = `Synced ${Object.keys(ouraDays).length} nights.`;
+    haptic();
+    render();
   } catch (error) {
-    message.textContent = `Sync failed: ${error.message}`;
+    message.textContent = `Sync failed: ${error.message}.`;
   }
 }
 
-// Pull-to-refresh: re-sync Oura when it is set up.
+function rememberSync() {
+  settings.lastSyncAt = new Date().toISOString();
+  localStorage.setItem("natural.settings", JSON.stringify(settings));
+}
+
+// Pull-to-refresh and "Sync now": re-sync Oura when it is set up.
 async function refreshFromOura() {
   if (!settings.workerUrl || !settings.appSecret) return toast("Connect Oura in Settings to sync");
   try {
     ouraDays = await fetchOura();
     save("oura", ouraDays);
-    render();
+    rememberSync();
     toast(`Synced ${Object.keys(ouraDays).length} nights`);
   } catch (error) {
     toast(`Sync failed: ${error.message}`);
   }
+  if (!document.activeElement?.matches("input, textarea")) render();
 }
 
 // ---- Backup and restore ----
@@ -1194,8 +1500,7 @@ async function backupOnOpen() {
 }
 
 function exportData() {
-  const backup = new Blob([JSON.stringify(backupData())], { type: "application/json" });
-  Object.assign(document.createElement("a"), { href: URL.createObjectURL(backup), download: `natural-backup-${todayIso()}.json` }).click();
+  saveFile(new Blob([JSON.stringify(backupData())], { type: "application/json" }), `natural-backup-${todayIso()}.json`);
 }
 
 async function importData(event) {
@@ -1204,7 +1509,9 @@ async function importData(event) {
     if (!backup || typeof backup.days !== "object") throw new Error("not a Natural backup");
     restoreFrom(backup, "from file");
   } catch (error) {
-    toast(`Import failed: ${error.message}`);
+    toast(`Import failed: ${error.message === "not a Natural backup" ? error.message : "that file isn't a Natural backup"}`);
+  } finally {
+    event.target.value = ""; // so picking the same file again still works
   }
 }
 
@@ -1224,7 +1531,9 @@ document.getElementById("drawer").addEventListener("click", (event) => {
   lightTouch();
   if (item.dataset.go) return goTo(item.dataset.go);
   closeDrawer();
-  ({ stats: openStatsSheet, report: openReportSheet, oura: openOuraSheet, partner: openPartnerSheet, mode: openModeSheet })[item.dataset.do]();
+  if (item.dataset.do === "report") return goToSettings("report");
+  if (item.dataset.do === "ring") return goToSettings("ring");
+  if (item.dataset.do === "mode") openModeSheet();
 });
 document.getElementById("scrim").addEventListener("click", closeDrawer);
 window.addEventListener("hashchange", render);
@@ -1271,6 +1580,7 @@ if (settings.workerUrl && settings.appSecret) {
   fetchOura().then((body) => {
     ouraDays = body;
     save("oura", ouraDays);
+    rememberSync();
     if (!document.getElementById("sheet-holder") && !document.activeElement?.matches("input, textarea")) render();
   }).catch(() => {});
 }
