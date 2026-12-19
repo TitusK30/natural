@@ -204,3 +204,19 @@ input[type=date] { width: 100%; padding: 13px; font-size: 17px; border: 1px soli
 .card h3 { margin: 0 0 6px; font-size: 16px; } .card p { margin: 6px 0; }
 
 .swipe-wrap:has(.swiped) .swipe-delete { visibility: visible; }
+
+/* ===== Sheet (final structure): fixed top bar, independently scrolling body, lifts above the keyboard ===== */
+.sheet { display: flex; flex-direction: column; padding: 0; overflow: hidden; bottom: var(--keyboard-inset, 0px); max-height: calc(var(--viewport-height, 100vh) - env(safe-area-inset-top) - 12px); border-radius: 28px 28px 0 0; box-shadow: 0 -12px 40px rgb(0 0 0 / .35); transition: bottom .2s var(--ease); }
+.sheet-bar { flex: none; padding: 8px 18px 12px; touch-action: none; cursor: grab; background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 7%, var(--card)), var(--card)); border-bottom: 1px solid var(--line); }
+.sheet-bar .handle { width: 40px; height: 5px; margin: 0 auto 12px; border-radius: 999px; background: color-mix(in srgb, var(--ink) 22%, transparent); }
+.bar-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 40px; }
+.bar-title { font-size: 20px; font-weight: 700; letter-spacing: -.01em; min-width: 0; }
+.bar-close { width: 36px; height: 36px; flex: none; border: 0; border-radius: 50%; background: var(--raised); color: var(--muted); display: grid; place-items: center; transition: transform .12s; }
+.bar-close:active { transform: scale(.9); }
+.bar-close svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; }
+.bar-action { flex: none; padding: 9px 20px; border: 0; border-radius: 999px; background: var(--accent); color: var(--on-accent); font-weight: 700; font-size: 16px; transition: transform .12s, filter .12s; }
+.bar-action:active { transform: scale(.95); filter: brightness(.92); }
+.sheet-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; touch-action: pan-y; padding: 4px 18px calc(28px + env(safe-area-inset-bottom)); }
+.temp-row { display: flex; gap: 8px; align-items: center; } .temp-row .grow-field { flex: 1; }
+.sheet-body > p.muted { margin-top: 12px; }
+textarea { resize: none; }

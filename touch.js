@@ -24,30 +24,21 @@ function watchSheets() {
   }, { passive: false });
 }
 
-// ---- Pull a sheet down to close it (grab bar, dimmed area, or anywhere when scrolled to the top) ----
+// ---- Close a sheet by dragging its top bar down (the content itself only ever scrolls) ----
 function watchSheetDrag() {
   let drag = null;
   document.addEventListener("touchstart", (event) => {
-    const holder = event.target.closest("#sheet-holder");
-    if (!holder || event.touches.length !== 1 || event.target.closest("input, textarea")) return;
-    const sheet = holder.querySelector(".sheet");
+    const bar = event.target.closest(".sheet-bar");
+    if (!bar || event.touches.length !== 1 || event.target.closest("button")) return;
+    const sheet = bar.closest(".sheet");
     const touch = event.touches[0];
-    const onBackground = event.target.classList.contains("backdrop");
-    const onGrabArea = !onBackground && touch.clientY - sheet.getBoundingClientRect().top <= 56;
-    if (!onBackground && !onGrabArea && sheet.scrollTop > 0) return; // mid-list: scroll as usual
-    drag = { sheet, holder, startX: touch.clientX, startY: touch.clientY, lastY: touch.clientY, lastTime: Date.now(), speed: 0, offset: 0, active: onBackground || onGrabArea };
-    if (drag.active) sheet.style.transition = "none";
+    drag = { sheet, holder: sheet.parentElement, startY: touch.clientY, lastY: touch.clientY, lastTime: Date.now(), speed: 0, offset: 0 };
+    sheet.style.transition = "none";
   }, { passive: true });
 
   document.addEventListener("touchmove", (event) => {
     if (!drag) return;
-    const { clientX: x, clientY: y } = event.touches[0];
-    if (!drag.active) {
-      // iOS only lets the first move be stopped: down starts a close-drag, up or sideways is a normal scroll.
-      if (y <= drag.startY || Math.abs(x - drag.startX) > Math.abs(y - drag.startY)) { drag = null; return; }
-      drag.active = true;
-      drag.sheet.style.transition = "none";
-    }
+    const y = event.touches[0].clientY;
     const now = Date.now();
     drag.speed = (y - drag.lastY) / Math.max(1, now - drag.lastTime);
     drag.lastY = y;
@@ -59,11 +50,10 @@ function watchSheetDrag() {
 
   const letGo = () => {
     if (!drag) return;
-    const { sheet, holder, offset, speed, active } = drag;
+    const { sheet, holder, offset, speed } = drag;
     drag = null;
-    if (!active) return;
     sheet.style.transition = "transform .2s ease-out";
-    if (offset > 100 || (offset > 30 && speed > 0.5)) {
+    if (offset > 90 || (offset > 30 && speed > 0.5)) {
       sheet.style.transform = "translateY(100%)";
       holder.style.transition = "opacity .2s";
       holder.style.opacity = "0";
@@ -74,6 +64,31 @@ function watchSheetDrag() {
   };
   document.addEventListener("touchend", letGo);
   document.addEventListener("touchcancel", letGo);
+}
+
+// After a drag, the lifted finger must not also "tap" whatever is underneath.
+function swallowNextClick() {
+  const block = (event) => { event.stopPropagation(); event.preventDefault(); };
+  document.addEventListener("click", block, { capture: true, once: true });
+  setTimeout(() => document.removeEventListener("click", block, { capture: true }), 350);
+}
+
+// ---- Hold a calendar day to open its log straight away ----
+function watchLongPress(openLog) {
+  const HOLD_MS = 500;
+  let timer = null, from = null;
+  document.addEventListener("touchstart", (event) => {
+    clearTimeout(timer);
+    const cell = event.target.closest("[data-select-date]");
+    if (!cell) return;
+    from = { x: event.touches[0].clientX, y: event.touches[0].clientY };
+    timer = setTimeout(() => { haptic(); swallowNextClick(); openLog(cell.dataset.selectDate); }, HOLD_MS);
+  }, { passive: true });
+  document.addEventListener("touchmove", (event) => {
+    if (timer && Math.abs(event.touches[0].clientX - from.x) + Math.abs(event.touches[0].clientY - from.y) > 10) { clearTimeout(timer); timer = null; }
+  }, { passive: true });
+  ["touchend", "touchcancel"].forEach((name) => document.addEventListener(name, () => { clearTimeout(timer); timer = null; }, { passive: true }));
+  document.addEventListener("contextmenu", (event) => { if (event.target.closest("[data-select-date]")) event.preventDefault(); });
 }
 
 // ---- Swipe a row left to reveal Delete ----
@@ -106,6 +121,7 @@ function watchRowSwipes() {
 
   const finish = () => {
     if (row && sideways) {
+      swallowNextClick();
       row.style.transition = "";
       const open = distance <= -OPEN_AT;
       row.classList.toggle("swiped", open);
@@ -199,25 +215,42 @@ export function enhanceInputs(root = document) {
 
 function watchKeyboard() {
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && event.target.matches('input[type="text"], input[type="password"], input[type="number"]')) event.target.blur();
+    if (event.key === "Enter" && event.target.matches('input[type="text"], input[type="password"], input[type="date"]')) event.target.blur();
   });
-  // A tap anywhere outside a field puts the keyboard away.
+  // A tap on empty space (not on a field, button or the sheet's scrolling content) puts the keyboard away.
   document.addEventListener("touchstart", (event) => {
-    if (document.activeElement?.matches("input, textarea") && !event.target.closest("input, textarea, .clear-x")) document.activeElement.blur();
+    if (document.activeElement?.matches("input, textarea") && !event.target.closest("input, textarea, .clear-x, #temp-sign, .sheet-bar")) document.activeElement.blur();
   }, { passive: true });
-  document.addEventListener("focusin", (event) => {
-    if (event.target.matches("input, textarea")) setTimeout(() => event.target.scrollIntoView({ block: "center", behavior: "smooth" }), 320);
-  });
-  // Shrink sheets to the space left above the keyboard.
+
+  // iOS keeps fixed elements at the bottom of the full screen, under the keyboard. Track what is really visible
+  // and lift the sheet by the keyboard's height, then scroll the typed-in field into view inside the sheet.
   const viewport = window.visualViewport;
-  if (viewport) {
-    const fit = () => document.documentElement.style.setProperty("--viewport-height", `${viewport.height}px`);
-    viewport.addEventListener("resize", fit);
-    fit();
-  }
+  const root = document.documentElement;
+  const fit = () => {
+    const keyboardHeight = Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop);
+    root.style.setProperty("--viewport-height", `${viewport.height}px`);
+    root.style.setProperty("--keyboard-inset", `${keyboardHeight}px`);
+    const field = document.activeElement;
+    if (keyboardHeight > 0 && field?.matches("input, textarea")) revealField(field);
+  };
+  if (viewport) { viewport.addEventListener("resize", fit); viewport.addEventListener("scroll", fit); fit(); }
+  document.addEventListener("focusin", (event) => {
+    if (event.target.matches("input, textarea")) setTimeout(() => revealField(event.target), 350);
+  });
 }
 
-export function initTouch({ onRefresh, openDrawer, closeDrawer }) {
+// Scrolls only the sheet's own content so the field sits in the middle of the space above the keyboard.
+function revealField(field) {
+  const body = field.closest(".sheet-body");
+  if (!body) return;
+  const fieldBox = field.getBoundingClientRect();
+  const bodyBox = body.getBoundingClientRect();
+  const visibleMiddle = bodyBox.top + body.clientHeight / 2;
+  body.scrollTo({ top: body.scrollTop + (fieldBox.top + fieldBox.height / 2 - visibleMiddle), behavior: "smooth" });
+}
+
+export function initTouch({ onRefresh, openDrawer, closeDrawer, openLog }) {
+  watchLongPress(openLog);
   watchSheets();
   watchSheetDrag();
   watchRowSwipes();

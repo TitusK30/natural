@@ -327,13 +327,21 @@ function closeDrawer() { document.body.classList.remove("drawer-open"); }
 
 // ---- Sheets ----
 
-function openSheet(html, bind) {
+// A sheet has a fixed top bar (handle, title, close or action button) and a body that scrolls on its own.
+// It closes by tapping the dimmed area, the close button, or dragging the top bar down.
+function openSheet(html, bind, action) {
   closeSheet();
+  const titleMatch = html.match(/^\s*<h3>([\s\S]*?)<\/h3>/);
+  const body = titleMatch ? html.slice(titleMatch[0].length) : html;
   const holder = document.createElement("div");
   holder.id = "sheet-holder";
-  holder.innerHTML = `<div class="backdrop"></div><div class="sheet"><div class="grab"></div>${html}</div>`;
+  holder.innerHTML = `<div class="backdrop"></div><div class="sheet">
+    <div class="sheet-bar"><div class="handle"></div><div class="bar-row"><div class="bar-title">${titleMatch ? titleMatch[1] : ""}</div>
+      ${action ? `<button class="bar-action" id="sheet-action">${action}</button>` : '<button class="bar-close" id="sheet-close" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg></button>'}</div></div>
+    <div class="sheet-body">${body}</div></div>`;
   document.body.appendChild(holder);
   holder.querySelector(".backdrop").addEventListener("click", closeSheet);
+  holder.querySelector("#sheet-close")?.addEventListener("click", closeSheet);
   enhanceInputs(holder);
   bind?.(holder.querySelector(".sheet"));
 }
@@ -347,10 +355,10 @@ function openLogSheet(date) {
   const choice = (name, field, options) => options.map(([value, label]) => `<button class="chip ${entry[field] === value ? "on" : ""}" data-group="${name}" data-value="${value}">${label}</button>`).join("");
   const yesNo = [["positive", "Positive"], ["negative", "Negative"]];
   openSheet(`
-    <div class="sheet-title"><h3>${prettyDate(date, { weekday: "long", month: "long", day: "numeric" })}</h3><button class="header-action" id="log-done">Done</button></div>
+    <h3>${prettyDate(date, { weekday: "short", month: "long", day: "numeric" })}</h3>
     <div class="stack">
       <label class="field">Temperature ${ouraTemp !== undefined ? `(Oura gave ${ouraTemp.toFixed(2)})` : "(same unit every day)"}</label>
-      <input type="number" step="0.01" inputmode="decimal" id="log-temp" value="${typeof entry.temp === "number" ? Number(entry.temp.toFixed(2)) : ""}" placeholder="e.g. 0.25">
+      <div class="temp-row"><div class="grow-field"><input type="text" inputmode="decimal" id="log-temp" value="${typeof entry.temp === "number" ? Number(entry.temp.toFixed(2)) : ""}" placeholder="e.g. 0.25"></div><button class="chip" id="temp-sign" type="button" aria-label="Plus or minus">+ / −</button></div>
       <label class="field">Today</label>
       <div class="chips">${toggle("Period", "period", entry.period)}${toggle("Ignore this night's temperature", "badNight", entry.badNight)}</div>
       <label class="field">Ovulation test</label><div class="chips">${choice("lh", "lhTest", yesNo)}</div>
@@ -360,18 +368,25 @@ function openLogSheet(date) {
       <div class="chips">${SYMPTOMS.map((name) => `<button class="chip ${entry.symptoms?.includes(name) ? "on" : ""}" data-symptom="${name}">${name}</button>`).join("")}</div>
       <label class="field">Notes</label><textarea id="log-notes" rows="2" placeholder="Anything worth remembering">${escapeHtml(entry.notes)}</textarea>
     </div>`, (sheet) => {
-    sheet.querySelectorAll(".chip").forEach((chip) => chip.addEventListener("click", () => {
+    // The phone's decimal keypad has no minus key, so this flips the sign.
+    sheet.querySelector("#temp-sign").addEventListener("click", () => {
+      const field = sheet.querySelector("#log-temp");
+      field.value = field.value.startsWith("-") ? field.value.slice(1) : field.value ? `-${field.value}` : "-";
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    sheet.querySelectorAll(".chip:not(#temp-sign)").forEach((chip) => chip.addEventListener("click", () => {
       lightTouch();
       const turningOn = !chip.classList.contains("on");
       if (chip.dataset.group) sheet.querySelectorAll(`[data-group="${chip.dataset.group}"]`).forEach((other) => other.classList.remove("on"));
       chip.classList.toggle("on", turningOn);
     }));
-    sheet.querySelector("#log-done").addEventListener("click", () => {
+    document.getElementById("sheet-action").addEventListener("click", () => {
       const isOn = (selector) => sheet.querySelector(selector)?.classList.contains("on");
       const groupValue = (name) => sheet.querySelector(`[data-group="${name}"].on`)?.dataset.value;
-      const tempText = sheet.querySelector("#log-temp").value;
+      const tempText = sheet.querySelector("#log-temp").value.replace(",", ".").trim();
+      const temp = tempText === "" || Number.isNaN(Number(tempText)) ? undefined : Number(tempText);
       manualDays[date] = JSON.parse(JSON.stringify({
-        temp: tempText === "" ? undefined : Number(tempText),
+        temp,
         period: isOn('[data-toggle="period"]') || undefined,
         badNight: isOn('[data-toggle="badNight"]') || undefined,
         lhTest: groupValue("lh"), sex: groupValue("sex"), pregnancyTest: groupValue("preg"),
@@ -383,7 +398,7 @@ function openLogSheet(date) {
       render();
       toast("Saved");
     });
-  });
+  }, "Save");
 }
 
 function openModeSheet() {
@@ -663,7 +678,7 @@ async function forceUpdate() {
   location.reload();
 }
 applyTheme();
-initTouch({ onRefresh: refreshFromOura, openDrawer, closeDrawer });
+initTouch({ onRefresh: refreshFromOura, openDrawer, closeDrawer, openLog: openLogSheet });
 render();
 // Quietly refresh Oura data on open when it has been set up.
 if (settings.workerUrl && settings.appSecret) {
