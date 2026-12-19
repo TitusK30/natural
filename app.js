@@ -302,6 +302,7 @@ function renderSettings() {
     <div class="swatches">${THEMES.map(([id, label, color]) => `<button class="swatch ${settings.theme === id ? "on" : ""}" data-theme-choice="${id}"><span style="background:${color}"></span>${label}</button>`).join("")}</div>
     <h2>Cycle</h2>${row("open-mode", "heart", "Purpose", MODE_LABELS[settings.mode])}
     <h2>Connections</h2>${row("open-oura", "ring", "Oura ring", ouraNights ? `${ouraNights} nights` : "Not connected")}${row("open-partner", "share", "Partner view")}
+    <h2>App</h2>${row("update-app", "disk", "Update app", loadedVersion ? `v${loadedVersion}` : "")}
     <h2>Data</h2>${row("open-report", "report", "Doctor report")}${row("data-export", "disk", "Export backup")}
     <label class="row"><div class="icon">${icon("disk")}</div><div class="grow">Import backup</div><input type="file" id="data-import" accept="application/json" hidden></label>
     <p class="muted" style="margin:16px 4px">Everything is stored only on this phone. Natural is not a medical device and is not clinically proven.</p>`;
@@ -520,6 +521,7 @@ function bindHandlers() {
   on("open-oura", "click", openOuraSheet);
   on("open-partner", "click", openPartnerSheet);
   on("open-report", "click", openReportSheet);
+  on("update-app", "click", forceUpdate);
   on("data-export", "click", exportData);
   on("data-import", "change", importData);
   watchMonthSwipe();
@@ -627,7 +629,39 @@ document.getElementById("drawer").addEventListener("click", (event) => {
 document.getElementById("scrim").addEventListener("click", closeDrawer);
 window.addEventListener("hashchange", render);
 matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => { if (settings.theme === "auto") applyTheme(); });
-if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
+// ---- Updates: check on open and every time the app comes back to the front; reload once when a new version is found ----
+
+let loadedVersion = null;
+async function latestVersion() {
+  try { return (await (await fetch(`version.json?t=${Date.now()}`, { cache: "no-store" })).json()).version; } catch { return null; }
+}
+
+async function checkForUpdate() {
+  const latest = await latestVersion();
+  if (!latest) return;
+  if (loadedVersion === null) { loadedVersion = latest; return; }
+  if (latest !== loadedVersion && !document.getElementById("sheet-holder")) {
+    toast("Updating Natural...");
+    await navigator.serviceWorker?.getRegistration().then((registration) => registration?.update());
+    setTimeout(() => location.reload(), 600);
+  }
+}
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("sw.js", { updateViaCache: "none" });
+  let reloading = false;
+  navigator.serviceWorker.addEventListener("controllerchange", () => { if (!reloading && loadedVersion !== null) { reloading = true; location.reload(); } });
+}
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") checkForUpdate(); });
+checkForUpdate();
+
+// Settings "Update app": clears the saved copy and reloads (your logged data is not touched).
+async function forceUpdate() {
+  toast("Updating...");
+  await Promise.all((await caches.keys()).map((name) => caches.delete(name)));
+  await Promise.all((await navigator.serviceWorker.getRegistrations()).map((registration) => registration.unregister()));
+  location.reload();
+}
 applyTheme();
 initTouch({ onRefresh: refreshFromOura, openDrawer, closeDrawer });
 render();
