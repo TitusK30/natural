@@ -2,6 +2,7 @@
 // These numbers show how the logic behaves on realistic fake data. They are not clinical accuracy.
 import { addDays, buildCycles, dailyStatus, daysBetween } from "../algorithm.js";
 import { randomPerson, simulate } from "./simulate.js";
+import { withAutoIgnored } from "../health.js";
 
 export function evaluatePeople(personCount, options = {}) {
   const totals = {
@@ -11,6 +12,9 @@ export function evaluatePeople(personCount, options = {}) {
   for (let person = 1; person <= personCount; person++) {
     const spec = randomPerson(person, options);
     const sim = simulate({ startDate: "2026-01-01", ...spec });
+    // Sick-night detection only looks at earlier nights, so running it once over the whole history is the same as
+    // running it each morning.
+    if (options.autoDetect) sim.days = withAutoIgnored(sim.days);
     const { finished } = buildCycles(sim.days, sim.endDate);
     const truthByStart = new Map(sim.truth.map((entry) => [entry.start, entry.ovulationDate]));
 
@@ -66,7 +70,8 @@ export function evaluatePeople(personCount, options = {}) {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const people = Number(process.argv[2] || 60);
-  for (const [label, options] of [["typical", {}], ["no fevers", { feverChance: 0 }], ["frequent fevers", { feverChance: 0.4 }], ["frequent fevers, marked as ignored", { feverChance: 0.4, flagFevers: true }]]) {
+  for (const [label, options] of [["typical", {}], ["no fevers", { feverChance: 0 }], ["frequent fevers", { feverChance: 0.4 }], ["frequent fevers, marked as ignored", { feverChance: 0.4, flagFevers: true }],
+    ["frequent fevers, found by Oura signals", { feverChance: 0.4, wearable: true, autoDetect: true }], ["no fevers, Oura signals on", { feverChance: 0, wearable: true, autoDetect: true }]]) {
     const report = evaluatePeople(people, options);
     console.log(label, JSON.stringify({ ...report, falseGreens: report.falseGreens.length, falseGreenDays: report.falseGreens.slice(0, 10) }, null, 1));
   }

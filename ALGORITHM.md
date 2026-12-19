@@ -10,6 +10,13 @@ Plain-language summary of `algorithm.js`. Every number is in `SETTINGS` at the t
 - **Scales**: °F is converted to °C. Oura deviations and thermometer readings are never compared with each other.
 - **Plausibility**: shifts giving a luteal phase outside 7 to 17 days are kept out of averages and predictions.
 
+## Sick nights, found automatically (`health.js`)
+- Each Oura night is compared with your own normal: the median of up to 30 earlier nights (sick nights left out).
+- Signals: lowest heart rate 5+ bpm above normal, HRV 25%+ below, breathing 1+/min above, or temperature 0.5 °C above the previous week. Two signals together mark the night sick; while recovering, one is enough. A deviation of 1 °C or more is a fever on its own. Under 4 hours of sleep is too short for a reliable reading.
+- A sick night is left out exactly like a night you mark "ignore". You can use it anyway from the log sheet; your own "ignore" always wins.
+- Thresholds sit above the normal luteal changes (heart rate about +2, HRV a little lower, breathing +0.3). Sources: Mishra et al., Nat Biomed Eng 2020; Smarr et al., Sci Rep 2020; Alzueta et al., Psychoneuroendocrinology 2022.
+- In simulation it catches 96% of sick nights and leaves out 0.5% of healthy ones.
+
 ## Green after ovulation
 - Needs 2 finished cycles of history.
 - Starts 2 days after the shift is confirmed, or 1 day if a positive LH test came 0 to 3 days before the rise.
@@ -37,9 +44,11 @@ Plain-language summary of `algorithm.js`. Every number is in `SETTINGS` at the t
 | Green days in a true fertile window | 52 | **0** |
 | Next-period error after ovulation | 2.3 days | 1.5 days |
 
+Frequent fevers (40% of cycles), not marked by hand: 7 false green days without Oura signals, **0** with automatic sick-night detection.
+
 ## What this cannot prove
 - The simulation proves the logic behaves safely on realistic fake data. It is not clinical accuracy: that needs real cycles with ovulation confirmed by LH tests or ultrasound.
-- A fever that starts within a few days before ovulation and runs into the luteal phase looks the same as ovulation to any temperature method. In a stress test with a fever in 40% of cycles, 7 such days in 1,200 cycles came out green. Marking sick nights as "ignore" brings this to zero, and logging LH tests helps.
+- A fever that starts within a few days before ovulation and runs into the luteal phase looks the same as ovulation to any temperature method. In a stress test with a fever in 40% of cycles, 7 such days in 1,200 cycles came out green. Marking sick nights as "ignore", or letting Oura's heart rate, HRV and breathing signals mark them automatically, brings this to zero in simulation, and logging LH tests helps.
 - Not FDA-cleared. Do not rely on it alone for birth control.
 
 Sources: Frank-Herrmann et al., Hum Reprod 2007 (Sensiplan); Wilcox et al., NEJM 1995 (fertile window); Bull et al., npj Digit Med 2019 (612,613 cycles); Oura ovulation validation, JMIR 2025; Hurst et al., Front Bioeng Biotechnol 2022 (wearable timing error).

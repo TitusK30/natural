@@ -1,26 +1,33 @@
-// Cloudflare Worker: keeps the Oura login and hands the app nightly temperature data.
+// Cloudflare Worker: keeps the Oura login, hands the app nightly Oura data (temperature, sleep, heart rate, HRV),
+// and holds the app's automatic backup. The backup is encrypted on the phone before it is sent, so the worker
+// only ever stores ciphertext. Nothing here is ever written to GitHub.
 // Secrets (set with `wrangler secret put`): OURA_CLIENT_ID, OURA_CLIENT_SECRET, APP_SECRET.
 // Plain variable (wrangler.toml): APP_ORIGIN, the GitHub Pages address allowed to call this worker.
-// KV namespace binding: OURA_KV, which stores only the Oura tokens.
+// KV namespace binding: OURA_KV, which stores the Oura tokens and the encrypted backups.
 
 const OURA_AUTHORIZE_URL = "https://cloud.ouraring.com/oauth/authorize";
 const OURA_TOKEN_URL = "https://api.ouraring.com/oauth/token";
 const OURA_API_URL = "https://api.ouraring.com/v2/usercollection";
-const HISTORY_DAYS = 180;
+const MAX_WINDOW_DAYS = 62;                 // one request covers at most this many nights (keeps the worker inside its CPU limit)
+const MAX_BACKUP_BYTES = 5 * 1024 * 1024;
+const DAILY_BACKUP_KEEP_SECONDS = 45 * 86400; // dated copies are kept 45 days; the latest is kept until replaced
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const corsHeaders = {
       "Access-Control-Allow-Origin": env.APP_ORIGIN,
-      "Access-Control-Allow-Headers": "Authorization",
+      "Access-Control-Allow-Headers": "Authorization, Content-Type",
+      "Access-Control-Allow-Methods": "GET, PUT, OPTIONS",
     };
     if (request.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
     try {
       if (url.pathname === "/login") return startLogin(url, env);
       if (url.pathname === "/callback") return finishLogin(url, env);
-      if (url.pathname === "/temps") return json(await fetchTemps(request, env), corsHeaders);
+      if (url.pathname === "/temps" || url.pathname === "/nights") return json(await fetchNights(request, url, env), corsHeaders);
+      if (url.pathname === "/backup") return json(await handleBackup(request, url, env), corsHeaders);
+      if (url.pathname === "/backups") return json(await listBackups(request, env), corsHeaders);
       return new Response("Natural Oura worker", { status: 200 });
     } catch (error) {
       return json({ error: error.message }, corsHeaders, error.status || 500);
@@ -95,31 +102,106 @@ async function getAccessToken(env) {
   return tokens.access_token;
 }
 
+// Follows Oura's next_token paging so long ranges come back whole.
 async function ouraGet(env, accessToken, collection, startDate, endDate) {
-  const query = new URLSearchParams({ start_date: startDate, end_date: endDate });
-  const response = await fetch(`${OURA_API_URL}/${collection}?${query}`, { headers: { Authorization: `Bearer ${accessToken}` } });
-  if (!response.ok) throw failure(`Oura ${collection} request failed (${response.status})`, 502);
-  return (await response.json()).data;
+  const items = [];
+  let nextToken = null;
+  do {
+    const query = new URLSearchParams({ start_date: startDate, end_date: endDate });
+    if (nextToken) query.set("next_token", nextToken);
+    const response = await fetch(`${OURA_API_URL}/${collection}?${query}`, { headers: { Authorization: `Bearer ${accessToken}` } });
+    if (!response.ok) throw failure(`Oura ${collection} request failed (${response.status})`, 502);
+    const body = await response.json();
+    items.push(...(body.data || []));
+    nextToken = body.next_token;
+  } while (nextToken);
+  return items;
 }
 
-// Returns { "2026-12-19": { temp: -0.12, badNight: false }, ... }
-async function fetchTemps(request, env) {
+const isoDay = (date) => date.toISOString().slice(0, 10);
+const roundTo = (value, places) => (typeof value === "number" && Number.isFinite(value) ? Number(value.toFixed(places)) : undefined);
+
+// The main sleep of a night: Oura's "long_sleep" if there is one, otherwise the longest period. Naps and rests are skipped.
+function mainSleepByDay(periods) {
+  const byDay = {};
+  for (const period of periods) {
+    if (period.type === "deleted" || period.type === "rest" || period.type === "late_nap") continue;
+    const best = byDay[period.day];
+    const isBetter = !best || (period.type === "long_sleep" && best.type !== "long_sleep")
+      || (period.type === best.type && (period.total_sleep_duration || 0) > (best.total_sleep_duration || 0));
+    if (isBetter) byDay[period.day] = period;
+  }
+  return byDay;
+}
+
+// Returns one entry per night, keyed by the day you woke up:
+// { "2026-12-19": { temp, readiness, sleepScore, bedStart, bedEnd, sleepSec, inBedSec, efficiency, latencySec,
+//                    deepSec, remSec, avgHr, lowHr, hrv, breath } }
+// Durations are seconds, heart rate bpm, HRV ms (RMSSD), breath per minute, temp °C deviation from your Oura baseline.
+// ?start=YYYY-MM-DD&end=YYYY-MM-DD picks the range (at most 62 nights); with no range, the last 62 nights.
+async function fetchNights(request, url, env) {
   requireAppSecret((request.headers.get("Authorization") || "").replace("Bearer ", ""), env);
   const accessToken = await getAccessToken(env);
-  const endDate = new Date().toISOString().slice(0, 10);
-  const startDate = new Date(Date.now() - HISTORY_DAYS * 86400000).toISOString().slice(0, 10);
+  const endDate = url.searchParams.get("end") || isoDay(new Date());
+  let startDate = url.searchParams.get("start") || isoDay(new Date(Date.parse(endDate) - (MAX_WINDOW_DAYS - 1) * 86400000));
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) throw failure("Dates must look like 2026-12-19", 400);
+  if (Date.parse(endDate) - Date.parse(startDate) > (MAX_WINDOW_DAYS - 1) * 86400000) {
+    startDate = isoDay(new Date(Date.parse(endDate) - (MAX_WINDOW_DAYS - 1) * 86400000));
+  }
+  // The sleep endpoint treats end_date as exclusive, so it asks for one more day.
+  const sleepEnd = isoDay(new Date(Date.parse(endDate) + 86400000));
 
-  const [readiness, sleep] = await Promise.all([
+  const [readiness, dailySleep, sleepPeriods] = await Promise.all([
     ouraGet(env, accessToken, "daily_readiness", startDate, endDate),
     ouraGet(env, accessToken, "daily_sleep", startDate, endDate),
+    ouraGet(env, accessToken, "sleep", startDate, sleepEnd),
   ]);
 
-  const sleepScoreByDay = Object.fromEntries(sleep.map((entry) => [entry.day, entry.score]));
-  const days = {};
+  const nights = {};
+  const nightFor = (day) => (nights[day] ||= {});
   for (const entry of readiness) {
-    if (typeof entry.temperature_deviation !== "number") continue;
-    const poorSleep = sleepScoreByDay[entry.day] !== undefined && sleepScoreByDay[entry.day] < 60;
-    days[entry.day] = { temp: entry.temperature_deviation, badNight: poorSleep };
+    const night = nightFor(entry.day);
+    if (typeof entry.temperature_deviation === "number") night.temp = roundTo(entry.temperature_deviation, 2);
+    if (typeof entry.score === "number") night.readiness = entry.score;
   }
-  return days;
+  for (const entry of dailySleep) if (typeof entry.score === "number") nightFor(entry.day).sleepScore = entry.score;
+  for (const [day, period] of Object.entries(mainSleepByDay(sleepPeriods))) {
+    if (day < startDate || day > endDate) continue;
+    Object.assign(nightFor(day), JSON.parse(JSON.stringify({
+      bedStart: period.bedtime_start, bedEnd: period.bedtime_end,
+      sleepSec: period.total_sleep_duration, inBedSec: period.time_in_bed, efficiency: period.efficiency,
+      latencySec: period.latency, deepSec: period.deep_sleep_duration, remSec: period.rem_sleep_duration,
+      avgHr: roundTo(period.average_heart_rate, 1), lowHr: period.lowest_heart_rate,
+      hrv: period.average_hrv, breath: roundTo(period.average_breath, 1),
+    })));
+  }
+  return nights;
+}
+
+// ---- Automatic backup (the phone encrypts it first; this only stores what it is given) ----
+
+async function handleBackup(request, url, env) {
+  requireAppSecret((request.headers.get("Authorization") || "").replace("Bearer ", ""), env);
+  if (request.method === "PUT") {
+    const text = await request.text();
+    if (text.length > MAX_BACKUP_BYTES) throw failure("Backup too large", 413);
+    const backup = JSON.parse(text);
+    if (!backup.cipher || !backup.iv || !backup.salt) throw failure("Backup must be encrypted", 400);
+    const savedAt = new Date().toISOString();
+    const stored = JSON.stringify({ ...backup, savedAt });
+    await env.OURA_KV.put("backup:latest", stored);
+    await env.OURA_KV.put(`backup:${savedAt.slice(0, 10)}`, stored, { expirationTtl: DAILY_BACKUP_KEEP_SECONDS });
+    return { savedAt };
+  }
+  const date = url.searchParams.get("date");
+  const key = date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? `backup:${date}` : "backup:latest";
+  const stored = await env.OURA_KV.get(key);
+  if (!stored) throw failure("No backup found", 404);
+  return JSON.parse(stored);
+}
+
+async function listBackups(request, env) {
+  requireAppSecret((request.headers.get("Authorization") || "").replace("Bearer ", ""), env);
+  const listing = await env.OURA_KV.list({ prefix: "backup:" });
+  return listing.keys.map((key) => key.name.slice(7)).filter((name) => name !== "latest").sort().reverse();
 }

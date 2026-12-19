@@ -21,12 +21,15 @@ function gaussian(random) {
 //   fever       { startOffset, days, size, flagged } an illness that lifts temperatures; flagged = marked "ignore this night"
 //   lhPositive  log a positive LH test the day before ovulation
 //   spottingOffset  log mid-cycle spotting as a period on this cycle day offset
+// wearable: also log Oura-style night signals (lowest heart rate, HRV, breathing rate, sleep). The luteal phase nudges
+//   them a little (heart rate +2, HRV -4 ms, breathing +0.3); illness moves them a lot, and not always all of them.
 // Returns { days, truth: [{ start, ovulationDate }], endDate }.
 export function simulate({
   startDate, cycleSpecs, seed = 1, noise = 0.05, noiseSd = 0, spikeChance = 0, missingChance = 0, periodLength = 4,
-  premenstrualDrop = false,
+  premenstrualDrop = false, wearable = false,
 }) {
   const random = seededRandom(seed);
+  const wearableRandom = seededRandom(seed + 991); // separate stream, so temperatures match runs without wearable data
   const days = {};
   const truth = [];
   let cycleStart = startDate;
@@ -51,6 +54,18 @@ export function simulate({
       days[date] = {};
       if (feverToday && fever.flagged) days[date].badNight = true;
       if (random() >= missingChance) days[date].temp = temp;
+      if (wearable) {
+        const w = wearableRandom;
+        const luteal = ovulates && stepsAfterShift >= 1;
+        const illness = feverToday ? 0.5 + w() : 0; // how hard this illness hits tonight's signals
+        Object.assign(days[date], {
+          lowHr: Math.round(54 + (luteal ? 2 : 0) + gaussian(w) * 1.6 + illness * 7),
+          hrv: Math.round(48 * (1 - illness * 0.3) - (luteal ? 4 : 0) + gaussian(w) * 5),
+          breath: Number((14.6 + (luteal ? 0.3 : 0) + gaussian(w) * 0.3 + illness * 1.5).toFixed(1)),
+          sleepSec: Math.round((7.2 + gaussian(w) * 0.6 - illness * 0.5) * 3600),
+          efficiency: Math.round(Math.min(98, 89 + gaussian(w) * 3 - illness * 6)),
+        });
+      }
       if (offset < periodLength) days[date].period = true;
       if (offset === spottingOffset) days[date].period = true;
       if (lhPositive && ovulates && offset === ovulationOffset - 1) days[date].lhTest = "positive";
@@ -65,7 +80,7 @@ export function simulate({
 // slow and early or late shifts, the odd fever and an occasional cycle without ovulation.
 // Ranges follow Bull 2019 (cycle 29.3 ± 5.2, luteal 12.4 ± 2.4, within-woman SD about 2.6 days) and wearable
 // validation studies (shift within about 2 days of true ovulation).
-export function randomPerson(seed, { cycles = 10, feverChance = 0.1, anovulatoryChance = 0.05, lhChance = 0.3, flagFevers = false } = {}) {
+export function randomPerson(seed, { cycles = 10, feverChance = 0.1, anovulatoryChance = 0.05, lhChance = 0.3, flagFevers = false, wearable = false } = {}) {
   const random = seededRandom(seed * 7919 + 17);
   const pick = (low, high) => low + random() * (high - low);
   const meanLength = pick(24, 36);
@@ -97,5 +112,6 @@ export function randomPerson(seed, { cycles = 10, feverChance = 0.1, anovulatory
     missingChance: pick(0, 0.2),
     spikeChance: pick(0, 0.04),
     premenstrualDrop: true,
+    wearable,
   };
 }

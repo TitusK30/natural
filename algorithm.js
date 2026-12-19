@@ -337,18 +337,25 @@ function fertilityLevel(today, prediction, trustedOvulation, lhPositive) {
 
 // The daily answer. Every red carries the reasons, so the logic is never a black box.
 // Green is only returned when the evidence is strong; anything uncertain is red.
+// checks lists every condition the deciding rule needs, met or not, and rule names which rule decided,
+// so the app can show exactly why today is red or green.
 export function dailyStatus(days, today) {
   const s = SETTINGS;
   const { finished, current } = buildCycles(days, today);
   const reasons = [];
+  const checks = [];
+  let rule = "none";
   let prediction = null, fertility = "unknown", trustedOvulation = null;
   const cycleDay = current ? daysBetween(current.start, today) + 1 : null;
+  const check = (ok, text) => { checks.push({ ok: Boolean(ok), text }); return Boolean(ok); };
   const result = (color) => ({
-    color, reasons, cycleDay, cyclesOfHistory: finished.length,
+    color, reasons, checks, rule, cycleDay, cyclesOfHistory: finished.length,
     ovulation: trustedOvulation, prediction, fertility,
   });
 
   if (!current) {
+    rule = "no-cycle";
+    check(false, "A period start is logged, so the cycle day is known.");
     reasons.push("No period start logged yet, so the cycle day is unknown.");
     return result("red");
   }
@@ -367,6 +374,9 @@ export function dailyStatus(days, today) {
     const { raisedDays, averageRise } = riseSoFar(days, shift, today, current.feverRise);
     const heldClearly = raisedDays >= s.sustainedHighDaysForEarlyShift && averageRise >= s.thirdDayRise;
     if (isEarly && !heldClearly) {
+      rule = "early-shift";
+      check(true, `Temperature shift found on ${shift.firstHighDate} (${shift.rule}).`);
+      check(false, `A shift ${daysEarly} days earlier than usual must stay raised at least ${s.thirdDayRise}° for ${s.sustainedHighDaysForEarlyShift} days (${raisedDays} so far).`);
       reasons.push(`Temperature rise on ${shift.firstHighDate} is ${daysEarly} days earlier than your history suggests (illness?). ` +
         `It counts as ovulation once it holds clearly for ${s.sustainedHighDaysForEarlyShift} days (${raisedDays} so far).`);
     } else {
@@ -380,6 +390,7 @@ export function dailyStatus(days, today) {
 
   // After a trusted shift the fertile phase is over, with a margin for the shift being a day or two early.
   if (shiftTrusted) {
+    rule = "after-ovulation";
     const lhBacksShift = lhDates.some((date) => { const gap = daysBetween(date, shift.firstHighDate); return gap >= 0 && gap <= 3; });
     let safeFrom = addDays(shift.confirmedOn, 1 + (lhBacksShift ? 0 : s.extraDaysWithoutLh));
     let waitReason = lhBacksShift
@@ -390,16 +401,21 @@ export function dailyStatus(days, today) {
       safeFrom = afterLh;
       waitReason = `Positive ovulation test on ${lastLh}, so ovulation may be later than the temperature shift. Green from ${safeFrom}.`;
     }
-    if (finished.length < s.cyclesNeededAfterShift) {
+    const latest = latestReading(days, today, shift.scale);
+    const dipped = Boolean(latest && latest.value <= shift.coverline + s.minimumRise);
+    check(true, `Temperature shift confirmed on ${shift.confirmedOn} (${shift.rule}); ovulation around ${shift.ovulationDate}.`);
+    const enoughHistory = check(finished.length >= s.cyclesNeededAfterShift, `At least ${s.cyclesNeededAfterShift} finished cycles of history (you have ${finished.length}).`);
+    const waited = check(today >= safeFrom, `Today is on or after ${safeFrom}: ${lhBacksShift ? "1 day after confirmation, since an LH test backs the shift" : `${1 + s.extraDaysWithoutLh} days after confirmation`}${afterLh && afterLh === safeFrom ? `, and ${s.daysFromLhToSafe} days after your last positive LH test` : ""}.`);
+    const held = check(!dipped, latest ? `Latest temperature (${latest.date}) still above the coverline.` : "Latest temperature still above the coverline (no reading in the last few days to re-check).");
+    if (!enoughHistory) {
       reasons.push(`Temperature shift confirmed, but only ${finished.length} finished cycle(s) of history; need ${s.cyclesNeededAfterShift}.`);
       return result("red");
     }
-    if (today < safeFrom) {
+    if (!waited) {
       reasons.push(waitReason);
       return result("red");
     }
-    const latest = latestReading(days, today, shift.scale);
-    if (latest && latest.value <= shift.coverline + s.minimumRise) {
+    if (!held) {
       reasons.push(`Your latest temperature (${latest.date}) dipped back to the coverline, so the rise is being re-checked.`);
       return result("red");
     }
@@ -409,17 +425,18 @@ export function dailyStatus(days, today) {
   if (shift) return result("red");
 
   // Before a confirmed shift we can only rely on past cycles (Sensiplan's 5-day and minus-8 rules, made stricter).
-  if (finished.length < s.cyclesNeededForGreen) {
+  rule = "before-ovulation";
+  if (!check(finished.length >= s.cyclesNeededForGreen, `At least ${s.cyclesNeededForGreen} finished cycles of history (you have ${finished.length}).`)) {
     reasons.push(`Only ${finished.length} finished cycle(s) of history; need ${s.cyclesNeededForGreen} before showing green.`);
   }
-  if (!hasRecentTemp(days, today)) {
+  if (!check(hasRecentTemp(days, today), `A usable temperature in the last ${s.maxDaysWithoutTemp} days (ignored nights do not count).`)) {
     reasons.push(`No usable temperature in the last ${s.maxDaysWithoutTemp} days.`);
   }
-  if (lhPositive) {
+  if (!check(!lhPositive, `No positive LH test in the last ${s.lhFertileDays} days.`)) {
     reasons.push("Positive ovulation test in the last few days.");
   }
   const previousCycle = finished[finished.length - 1];
-  if (previousCycle && !previousCycle.ovulationPlausible) {
+  if (!check(!previousCycle || previousCycle.ovulationPlausible, "Your last cycle had a confirmed ovulation, so this bleed is a true period.")) {
     reasons.push("Your last cycle had no confirmed ovulation, so this bleed may not be a true period.");
   }
 
@@ -427,17 +444,17 @@ export function dailyStatus(days, today) {
   const pastOvulationDays = finished.slice(-s.earliestOvulationCycles)
     .filter((cycle) => cycle.ovulation && cycle.lutealDays >= s.minLutealDays)
     .map((cycle) => cycle.ovulationDay);
-  if (pastOvulationDays.length < s.cyclesNeededForGreen) {
+  if (!check(pastOvulationDays.length >= s.cyclesNeededForGreen, `Ovulation found in at least ${s.cyclesNeededForGreen} past cycles (found in ${pastOvulationDays.length}).`)) {
     reasons.push(`Ovulation was detected in only ${pastOvulationDays.length} past cycle(s); need ${s.cyclesNeededForGreen}.`);
   } else {
     const earliestOvulationDay = Math.min(...pastOvulationDays);
     const minusEight = earliestOvulationDay + 1 - 8; // earliest first higher reading minus 8
-    const lastSafeDay = Math.min(
-      s.absoluteSafeCycleDay,
-      minusEight,
-      earliestOvulationDay - s.fertileDaysBeforeOvulation - prediction.ovulationSpread - s.safetyMarginDays,
-    );
-    if (cycleDay > lastSafeDay) {
+    const spreadRule = earliestOvulationDay - s.fertileDaysBeforeOvulation - prediction.ovulationSpread - s.safetyMarginDays;
+    const lastSafeDay = Math.min(s.absoluteSafeCycleDay, minusEight, spreadRule);
+    const inSafeDays = check(cycleDay <= lastSafeDay, `Cycle day ${cycleDay} is on or before the last safe early day, day ${Math.max(lastSafeDay, 0)}: the earliest of day ${s.absoluteSafeCycleDay}, ` +
+      `the minus-8 rule (day ${minusEight}) and your earliest ovulation (day ${earliestOvulationDay}) minus ${s.fertileDaysBeforeOvulation} days of sperm survival, ` +
+      `your spread of ${prediction.ovulationSpread} and ${s.safetyMarginDays} more (day ${spreadRule}).`);
+    if (!inSafeDays) {
       reasons.push(`Cycle day ${cycleDay} is past the safe early days (up to day ${Math.max(lastSafeDay, 0)}) and ovulation is not confirmed yet.`);
     }
   }

@@ -10,4 +10,6 @@ One-time setup:
 6. Open `https://natural-oura.<your-subdomain>.workers.dev/login?key=<APP_SECRET>` once and approve access.
 7. In the app: Settings → paste the worker URL and APP_SECRET (stored only on your phone) → Sync.
 
-The worker stores only Oura tokens. Cycle data never leaves the phone.
+The worker stores the Oura tokens and the app's automatic backup. The backup is encrypted on the phone with your APP_SECRET before it is sent, so the worker only holds ciphertext.
+
+Already set up an older version? Run `wrangler deploy` again to get sleep, heart rate and HRV sync and backups. No new secrets are needed.

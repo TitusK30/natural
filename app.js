@@ -1,7 +1,12 @@
-import { dailyStatus, buildCycles, cycleLengthHistory, findCycleStarts, addDays, daysBetween } from "./algorithm.js";
+import { SETTINGS, dailyStatus, buildCycles, cycleLengthHistory, findCycleStarts, addDays, daysBetween } from "./algorithm.js";
 import { buildAlerts, cycleInsights, forecastAccuracy, periodForecast, pregnancyProgress, safetyAudit, toCsv } from "./insights.js";
 import { SYMPTOM_GROUPS, SYMPTOM_INDEX, symptomEmoji } from "./symptoms.js";
 import { enhanceInputs, initTouch, haptic, dismissSheet } from "./touch.js";
+import {
+  DEFAULT_BASELINE_C, PHASES, calibrateBaseline, cleanTemperature, formatDuration, phaseMap, phasePatterns,
+  sleepSummary, symptomPatterns, withAutoIgnored,
+} from "./health.js";
+import { downloadBackup, listBackups, uploadBackup } from "./backup.js";
 
 const MODE_LABELS = { tracking: "Tracking", conceive: "Trying to conceive", birth_control: "Birth control", pregnant: "Pregnant" };
 const THEMES = [
@@ -25,15 +30,27 @@ const ICONS = {
   check: "M5 12.5l4.5 4.5L19 7.5",
   close: "M7 7l10 10M17 7L7 17",
   thermo: "M10 14V5a2 2 0 0 1 4 0v9a4 4 0 1 1-4 0z",
+  stats: "M4 20V10 M10 20V4 M16 20v-8 M22 20H2",
+  moon: "M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z",
+  pulse: "M3 12h4l2-6 4 12 2-6h6",
+  help: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6V14 M12 17.2v.1",
+  cloud: "M7 18h10a4 4 0 0 0 .5-8A6 6 0 0 0 6 9.5 4.3 4.3 0 0 0 7 18z",
 };
 const icon = (name) => `<svg viewBox="0 0 24 24"><path d="${ICONS[name]}"/></svg>`;
 
 const load = (key, fallback) => JSON.parse(localStorage.getItem(`natural.${key}`) || JSON.stringify(fallback));
-const save = (key, value) => localStorage.setItem(`natural.${key}`, JSON.stringify(value));
+const save = (key, value) => {
+  localStorage.setItem(`natural.${key}`, JSON.stringify(value));
+  if (key === "days") scheduleBackup();
+};
 
 let manualDays = load("days", {});
 let ouraDays = load("oura", {});
-let settings = { mode: "tracking", theme: "auto", workerUrl: "", appSecret: "", pregnancyStart: "", ...load("settings", {}) };
+let settings = {
+  mode: "tracking", theme: "auto", workerUrl: "", appSecret: "", pregnancyStart: "",
+  tempUnit: "F", tempBaselineC: null, autoBackup: true, lastBackupAt: "", dismissed: {},
+  ...load("settings", {}),
+};
 let currentTab = "today";
 let calendarMonth = todayIso().slice(0, 7);
 let calendarSelected = todayIso();
@@ -52,20 +69,34 @@ const shortDate = (iso) => prettyDate(iso, { month: "short", day: "numeric" });
 const capitalize = (text) => text[0].toUpperCase() + text.slice(1);
 const lightTouch = haptic;
 
-// Shows a temperature the way it was logged: Oura-style deviations get a sign, Fahrenheit and Celsius get their unit.
-function formatTemp(temp) {
-  if (typeof temp !== "number") return "";
-  if (Math.abs(temp) < 5) return `${temp > 0 ? "+" : temp < 0 ? "−" : ""}${Math.abs(temp).toFixed(2)}°`;
-  return `${temp.toFixed(2)}°${temp > 50 ? "F" : "C"}`;
+// Shows a raw Oura-style deviation with its sign (used where the exact number matters, like the log sheet).
+function formatDeviation(temp) {
+  return `${temp > 0 ? "+" : temp < 0 ? "−" : ""}${Math.abs(temp).toFixed(2)}°`;
 }
 
-// Manual entries win over Oura for the same day.
+// The baseline that turns Oura's deviation into a body temperature: yours if you set it or logged thermometer
+// readings on Oura nights, otherwise a typical 36.5 °C (shown with ≈).
+function temperatureOptions() {
+  const calibrated = settings.tempBaselineC ?? calibrateBaseline(ouraDays, manualDays);
+  return { unit: settings.tempUnit === "C" ? "C" : "F", baselineC: calibrated ?? DEFAULT_BASELINE_C, calibrated: calibrated !== null };
+}
+
+// Any temperature as a clean body temperature in your unit, e.g. "≈97.9°F".
+function formatTemp(temp) {
+  const clean = cleanTemperature(temp, temperatureOptions());
+  if (!clean) return "";
+  return `${clean.estimated ? "≈" : ""}${clean.value.toFixed(clean.unit === "F" ? 1 : 2)}°${clean.unit}`;
+}
+
+// Manual entries win over Oura for the same day. Nights that look sick from Oura's signals are left out
+// automatically (see health.js); your own "ignore" and "use this night anyway" choices always win.
 function mergedDays() {
   const merged = {};
   for (const date of new Set([...Object.keys(ouraDays), ...Object.keys(manualDays)])) {
-    merged[date] = { ...ouraDays[date], ...manualDays[date] };
+    const { badNight: _olderSyncFlag, ...oura } = ouraDays[date] || {}; // older syncs flagged poor sleep here; detection replaces it
+    merged[date] = { ...oura, ...manualDays[date] };
   }
-  return merged;
+  return withAutoIgnored(merged);
 }
 
 // ---- Theme ----
@@ -167,6 +198,72 @@ function ringHtml({ label, big, small, progress, extra = "" }) {
 }
 
 const statusPill = (text, tone) => `<div class="status-pill ${tone}"><span class="pulse"></span>${escapeHtml(text)}</div>`;
+const statsButton = `<button class="icon-button" id="open-stats" aria-label="Cycle stats">${icon("stats")}</button>`;
+
+// ---- Prompts on Today: one tap to act on what would make the app more reliable ----
+
+// Each prompt can be put away for the day with "Not now".
+const isDismissed = (key) => settings.dismissed?.[key] === todayIso();
+
+function buildPrompts(days, today, status) {
+  const prompts = [];
+  // Last night (today's reading, or yesterday's if today has none yet).
+  const night = [today, addDays(today, -1)].find((date) => days[date] && (typeof days[date].temp === "number" || days[date].lowHr !== undefined));
+  const entry = night ? days[night] : null;
+  const when = night === today ? "Last night" : "The night before last";
+  if (entry?.autoIgnored && !isDismissed(`auto-${night}`)) {
+    const what = entry.autoKind === "short" ? `was too short for a reliable temperature (${entry.autoIgnored[0]})` : `looked like you might be getting sick: ${entry.autoIgnored.join(", ")}`;
+    prompts.push({ key: `auto-${night}`, tone: "warn", text: `${when} ${what}. Natural is leaving its temperature out so it cannot fake an ovulation shift.`,
+      actions: [["keep-night", "Use it anyway", night], ["dismiss", "OK", ""]] });
+  } else if (entry && !entry.badNight && !entry.keepNight && entry.watch?.length >= 2 && !isDismissed(`watch-${night}`)) {
+    // Two weaker hints together (a temperature jump alone is usually just ovulation, so it never prompts on its own).
+    prompts.push({ key: `watch-${night}`, tone: "warn", text: `${when} was a little off (${entry.watch.join(", ")}). Feeling sick, drinking or a late night? Mark it ignored so it cannot fake a shift.`,
+      actions: [["ignore-night", "Ignore that night", night], ["dismiss", "I'm fine", ""]] });
+  }
+  // LH tests are the cheapest way to make the fertile window and green days more reliable.
+  const nearOvulation = status.prediction && !status.ovulation && settings.mode !== "pregnant"
+    && daysBetween(status.prediction.predictedOvulation, today) >= -4 && daysBetween(status.prediction.predictedOvulation, today) <= 2;
+  if ((nearOvulation || status.fertility === "high" || status.fertility === "peak") && !status.ovulation && !days[today]?.lhTest && !isDismissed("lh")) {
+    prompts.push({ key: "lh", tone: "info", text: "Ovulation could be close. Take an LH test today and log it: a positive test confirms the timing and can make green days come sooner.",
+      actions: [["lh-positive", "Positive", today], ["lh-negative", "Negative", today], ["dismiss", "Not now", ""]] });
+  }
+  return prompts;
+}
+
+const promptsHtml = (prompts) => prompts.map((prompt) => `<div class="alert prompt ${prompt.tone}"><p>${escapeHtml(prompt.text)}</p><div class="prompt-actions">${prompt.actions.map(([action, label, date], index) =>
+  `<button class="${index === prompt.actions.length - 1 && action === "dismiss" ? "prompt-quiet" : "alert-action"}" data-prompt="${action}" data-prompt-key="${prompt.key}" data-prompt-date="${date}">${escapeHtml(label)}</button>`).join("")}</div></div>`).join("");
+
+function handlePrompt(button) {
+  lightTouch();
+  const { prompt: action, promptKey: key, promptDate: date } = button.dataset;
+  const entry = { ...manualDays[date] };
+  if (action === "keep-night") { entry.keepNight = true; delete entry.badNight; toast("Using that night's temperature"); }
+  if (action === "ignore-night") { entry.badNight = true; delete entry.keepNight; toast("Night ignored"); }
+  if (action === "lh-positive") { entry.lhTest = "positive"; toast("Positive LH test logged"); }
+  if (action === "lh-negative") { entry.lhTest = "negative"; toast("Negative LH test logged"); }
+  if (action === "dismiss") { settings.dismissed = { ...pruneDismissed(), [key]: todayIso() }; save("settings", settings); }
+  else { manualDays[date] = entry; save("days", manualDays); }
+  render();
+}
+
+// Keeps only today's "Not now" choices, so the list never grows.
+const pruneDismissed = () => Object.fromEntries(Object.entries(settings.dismissed || {}).filter(([, day]) => day === todayIso()));
+
+// ---- Sleep card ----
+
+function sleepCardHtml(days, today, status) {
+  const phaseKey = phaseMap(days, today)[today] || (status.ovulation ? "luteal" : null);
+  const summary = sleepSummary(days, today, phaseKey);
+  if (!summary) return "";
+  const percent = (value) => (value === null ? "–" : `${Math.round(value)}%`);
+  const tile = (label, value, usual) => `<div class="sleep-tile"><b>${value}</b><span>${label}</span>${usual ? `<small>usual ${usual}</small>` : ""}</div>`;
+  return `<h2>Sleep</h2><div class="card sleep-card">
+    <div class="sleep-head">${icon("moon")}<div><b>${summary.date === today ? "Last night" : "Night before last"}</b><span>${summary.bedtime && summary.wake ? `${summary.bedtime} to ${summary.wake}` : ""}</span></div></div>
+    <div class="sleep-tiles">${tile("Asleep", formatDuration(summary.sleepSec), summary.usualSleepSec ? formatDuration(summary.usualSleepSec) : "")}${tile("Efficiency", percent(summary.efficiency), summary.usualEfficiency ? percent(summary.usualEfficiency) : "")}${tile("Bedtime", summary.bedtime || "–", summary.usualBedtime || "")}</div>
+    ${summary.deepSec || summary.remSec ? `<p class="muted sleep-stages">Deep ${summary.deepSec ? formatDuration(summary.deepSec) : "–"} · REM ${summary.remSec ? formatDuration(summary.remSec) : "–"}${summary.latencySec ? ` · fell asleep in ${formatDuration(summary.latencySec)}` : ""}</p>` : ""}
+    ${summary.notes.map((note) => `<p class="sleep-note">${escapeHtml(note)}</p>`).join("")}
+    ${summary.tip ? `<div class="sleep-tip"><b>${PHASES[phaseKey].label} tip</b> ${escapeHtml(summary.tip)}</div>` : ""}</div>`;
+}
 
 // Consecutive days, ending today or yesterday, that have a temperature. A small reward for logging.
 function loggingStreak(days, today) {
@@ -187,7 +284,7 @@ function renderToday() {
   const marksFor = buildDayMarks(days, today, status);
   const streak = loggingStreak(days, today);
   const streakBadge = streak >= 2 ? `<div class="streak" title="Days in a row with a temperature">🔥 ${streak}</div>` : "";
-  const todayHeader = header(prettyDate(today, { weekday: "long" }), prettyDate(today, { month: "long", day: "numeric" }), streakBadge);
+  const todayHeader = header(prettyDate(today, { weekday: "long" }), prettyDate(today, { month: "long", day: "numeric" }), streakBadge + statsButton);
 
   const weekHtml = Array.from({ length: 7 }, (_, index) => addDays(today, index - 5)).map((date) => {
     const marks = marksFor(date);
@@ -223,17 +320,19 @@ function renderToday() {
   const daysToPeriod = prediction ? daysBetween(today, prediction.nextPeriodStart) : null;
   const forecast = periodForecast(status, today, days);
   const todayTemp = days[today]?.temp;
-  const tempLine = status.cycleDay ? `<button class="ring-temp ${typeof todayTemp === "number" ? "" : "empty"} ${days[today]?.badNight ? "ignored" : ""}" data-log-date="${today}" aria-label="Today's temperature">${icon("thermo")}<span>${typeof todayTemp === "number" ? formatTemp(todayTemp) : "Add temp"}</span></button>` : "";
+  const tempLine = status.cycleDay ? `<button class="ring-temp ${typeof todayTemp === "number" ? "" : "empty"} ${days[today]?.badNight ? "ignored" : ""}" data-log-date="${today}" aria-label="Today's temperature${days[today]?.badNight ? ", ignored" : ""}">${icon("thermo")}<span>${typeof todayTemp === "number" ? formatTemp(todayTemp) : "Add temp"}</span></button>` : "";
+  const prompts = buildPrompts(days, today, status);
 
   return `${todayHeader}
     <div class="hero ${status.color}">
       ${ringHtml({ label: status.cycleDay ? "Cycle day" : "", big: status.cycleDay || "Start", small: status.cycleDay ? `of about ${cycleLength}` : "Log a period", progress, extra: tempLine })}
-      ${statusPill(wording.headline, status.color)}
+      <button class="pill-button" id="open-why" aria-label="Why ${status.color} today">${statusPill(wording.headline, status.color)}</button>
       ${wording.subline ? `<div class="summary">${escapeHtml(wording.subline)}</div>` : ""}
     </div>
     ${phase ? `<div class="phase"><b>${phase.name}</b><span>${phase.hint}</span></div>` : ""}
     ${forecast ? `<div class="forecast-card"><span class="forecast-icon">${icon("drop")}</span><div><b>${forecast.title}</b><p>${escapeHtml(forecast.text)}</p></div></div>` : ""}
     ${wording.warning ? `<div class="warning">${wording.warning}</div>` : ""}
+    ${promptsHtml(prompts)}
     ${alertsHtml(alerts)}
     <div class="card week">${weekHtml}</div>
     <div class="quick">
@@ -242,8 +341,9 @@ function renderToday() {
     </div>
     ${logButton}
     ${!forecast && daysToPeriod !== null && daysToPeriod >= 0 ? `<div class="countdown"><span>Next period</span><b>${daysToPeriod === 0 ? "Today" : daysToPeriod === 1 ? "Tomorrow" : `in ${daysToPeriod} days`}</b></div>` : ""}
+    ${sleepCardHtml(days, today, status)}
     <h2>Details</h2>
-    <details><summary>Why ${status.color === "green" ? "green" : "red"}?</summary><ul>${status.reasons.map((reason) => `<li>${escapeHtml(reason)}</li>`).join("")}</ul></details>
+    <button class="row why-row" id="open-why-row"><div class="icon">${icon("help")}</div><div class="grow">Why ${status.color} today?</div><div class="value">${status.checks.filter((item) => item.ok).length} of ${status.checks.length} checks</div><span class="chevron">›</span></button>
     <details><summary>Cycle forecast</summary><ul>${details.map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul></details>`;
 }
 
@@ -311,13 +411,13 @@ function renderCalendar() {
     entry.sex && `<span class="tag t-sex">♥ ${capitalize(entry.sex)} sex</span>`,
     entry.lhTest && `<span class="tag t-test">${capitalize(entry.lhTest)} ovulation test</span>`,
     entry.pregnancyTest && `<span class="tag t-test">${capitalize(entry.pregnancyTest)} pregnancy test</span>`,
-    typeof entry.temp === "number" && `<span class="tag">${icon("thermo")}${formatTemp(entry.temp)}${entry.badNight ? " (ignored)" : ""}</span>`,
+    typeof entry.temp === "number" && `<span class="tag">${icon("thermo")}${formatTemp(entry.temp)}${entry.autoIgnored ? " (sick night, ignored)" : entry.badNight ? " (ignored)" : ""}</span>`,
     ...(entry.symptoms || []).map((name) => `<span class="tag">${symptomEmoji(name)} ${escapeHtml(name)}</span>`),
   ].filter(Boolean);
   const recentDates = Object.keys(manualDays).filter((date) => Object.keys(manualDays[date]).length).sort().reverse().slice(0, 6);
   const recentLabel = (entryForDate) => entryForDate.period ? "Period" : entryForDate.symptoms?.[0] ? `${symptomEmoji(entryForDate.symptoms[0])} ${entryForDate.symptoms[0]}` : typeof entryForDate.temp === "number" ? "Temperature" : "Note";
 
-  return `${header(prettyDate(firstOfMonth, { month: "long", year: "numeric" }))}
+  return `${header(prettyDate(firstOfMonth, { month: "long", year: "numeric" }), "", statsButton)}
     <div class="month-tools"><button class="chip" id="month-prev" aria-label="Previous month">‹</button><button class="chip" id="month-today">Today</button><button class="chip" id="month-next" aria-label="Next month">›</button></div>
     <div class="month-swipe ${monthSlide}"><div class="grid">${["S", "M", "T", "W", "T", "F", "S"].map((letter) => `<div class="dow">${letter}</div>`).join("")}${cells.join("")}</div></div>
     <div class="callout ${callout.tone} ${inThisMonth ? "pointed" : ""}" style="--col:${column}" data-date="${calendarSelected}">
@@ -354,7 +454,21 @@ function renderInsights() {
   const trustHtml = `${accuracy ? `<div class="card"><h3>Forecast accuracy</h3><p>Cycle-length forecasts were off by <b>${accuracy.averageErrorDays.toFixed(1)} days</b> on average across ${accuracy.cyclesChecked} cycles, each forecast using only the cycles before it.</p></div>` : ""}
     ${audit ? `<div class="card"><h3>Safety check</h3><p>Replaying your history day by day, the app showed green on <b>${audit.greenDays}</b> of ${audit.totalDays} days and red on ${audit.redDays}. Green days that fell in a fertile window: <b>${audit.greenInFertileWindow}</b>.</p><p class="muted">The goal is zero. This checks the code on your own data, not clinical accuracy.</p></div>` : ""}`;
 
-  return `${header("Insights")}${statsHtml}${trustHtml}
+  const patterns = phasePatterns(days, today);
+  const show = (value, format) => (value === null ? "–" : format(value));
+  const phaseHtml = patterns ? `<h2>Heart rate, HRV and sleep by phase</h2><div class="card">
+      <table class="phase-table"><thead><tr><th>Phase</th><th>Rest HR</th><th>HRV</th><th>Sleep</th><th>Eff.</th></tr></thead><tbody>
+      ${patterns.table.map((row) => `<tr><td><i class="phase-dot ${row.phase}"></i>${row.label}</td><td>${show(row.lowHr, (value) => value.toFixed(1))}</td><td>${show(row.hrv, (value) => value.toFixed(0))}</td><td>${show(row.sleepSec, formatDuration)}</td><td>${show(row.efficiency, (value) => `${Math.round(value)}%`)}</td></tr>`).join("")}
+      </tbody></table>${patterns.notes.map((note) => `<p>${escapeHtml(note)}</p>`).join("")}
+      <p class="muted">Averages from nights in cycles where ovulation was confirmed. Sick and ignored nights are left out. Rest HR in bpm, HRV in ms.</p></div>` : "";
+  const symptoms = symptomPatterns(days, today);
+  const symptomHtml = `<h2>Symptom patterns</h2><div class="card">${symptoms.length
+    ? symptoms.slice(0, 8).map((pattern) => `<div class="pattern-row"><b>${symptomEmoji(pattern.name)} ${escapeHtml(pattern.name)}</b><span>${escapeHtml(pattern.text)}</span></div>`).join("")
+    : '<p class="muted">Log how you feel for a couple of cycles. Symptoms that keep landing in the same phase show up here.</p>'}</div>`;
+  const recentSick = Object.keys(days).filter((date) => date > addDays(today, -90) && days[date].autoIgnored);
+  const sickHtml = Object.keys(ouraDays).length ? `<div class="card"><h3>Sick nights</h3><p>In the last 90 days, <b>${recentSick.length}</b> night${recentSick.length === 1 ? " was" : "s were"} left out automatically because Oura's heart rate, HRV, breathing or temperature looked like illness or a very short night.</p><p class="muted">Open any day in the calendar to use a night anyway.</p></div>` : "";
+
+  return `${header("Insights")}${statsHtml}${trustHtml}${sickHtml}${phaseHtml}${symptomHtml}
     <h2>Temperature this cycle</h2><div class="card">${current ? temperatureChart(days, current, finished[finished.length - 1], today) : '<p class="muted">Log a period start to begin a cycle.</p>'}</div>
     <h2>Cycle lengths</h2><div class="card">${history.length ? lengthChart(history) : '<p class="muted">No finished cycles yet.</p>'}</div>`;
 }
@@ -418,11 +532,13 @@ function renderSettings() {
     <h2>Look</h2>
     <div class="swatches">${THEMES.map(([id, label, color]) => `<button class="swatch ${settings.theme === id ? "on" : ""}" data-theme-choice="${id}"><span style="background:${color}"></span>${label}</button>`).join("")}</div>
     <h2>Cycle</h2><div class="group">${row("open-mode", "heart", "Purpose", MODE_LABELS[settings.mode])}</div>
+    <h2>Temperature</h2><div class="group">${row("open-temp", "thermo", "Unit and baseline", `°${temperatureOptions().unit}, ${formatTemp(0)}`)}</div>
     <h2>Connections</h2><div class="group">${row("open-oura", "ring", "Oura ring", ouraNights ? `${ouraNights} nights` : "Not connected")}${row("open-partner", "share", "Partner view")}</div>
+    <h2>Backup</h2><div class="group">${row("open-backup", "cloud", "Automatic backup", backupConfigured() ? (settings.lastBackupAt ? `Saved ${backupLabel(settings.lastBackupAt)}` : "On") : "Needs Oura worker")}${row("open-restore", "cloud", "Restore backup")}</div>
     <h2>Data</h2><div class="group">${row("open-report", "report", "Doctor report")}${row("data-export", "disk", "Export backup")}
     <label class="row"><div class="icon">${icon("disk")}</div><div class="grow">Import backup</div><input type="file" id="data-import" accept="application/json" hidden></label></div>
     <h2>App</h2><div class="group">${row("update-app", "disk", "Update app", loadedVersion ? versionLabel(loadedVersion) : "")}</div>
-    <p class="muted footnote">Everything is stored only on this phone. Natural is not a medical device and is not clinically proven.</p>`;
+    <p class="muted footnote">Your log lives on this phone. The automatic backup is encrypted on the phone before it goes to your own Oura worker, and never to GitHub. Natural is not a medical device and is not clinically proven.</p>`;
 }
 
 // ---- Side menu ----
@@ -430,6 +546,7 @@ function renderSettings() {
 const DRAWER_ITEMS = [
   { tab: "today", label: "Today", color: "var(--accent)" }, { tab: "calendar", label: "Calendar", color: "var(--period)" },
   { tab: "insights", label: "Insights", color: "var(--good)" }, { tab: "settings", label: "Settings", color: "var(--muted)" },
+  { action: "stats", label: "Cycle stats", icon: "stats", color: "var(--good)" },
   { action: "report", label: "Doctor report", icon: "report", color: "var(--warn)" }, { action: "oura", label: "Oura ring", icon: "ring", color: "var(--accent)" },
   { action: "partner", label: "Partner view", icon: "share", color: "var(--period)" }, { action: "mode", label: "Purpose", icon: "heart", color: "var(--bad)" },
 ];
@@ -532,16 +649,19 @@ function bindSymptomPicker(sheet) {
 function openLogSheet(date) {
   const entry = manualDays[date] || {};
   const ouraTemp = ouraDays[date]?.temp;
+  const judged = mergedDays()[date] || {};
+  const autoReasons = judged.autoIgnored || judged.autoKept;
   const toggle = (label, key, isOn) => `<button class="chip ${key === "period" ? "period" : ""} ${isOn ? "on" : ""}" data-toggle="${key}">${label}</button>`;
   const choice = (name, field, options) => options.map(([value, label]) => `<button class="chip ${entry[field] === value ? "on" : ""}" data-group="${name}" data-value="${value}">${label}</button>`).join("");
   const yesNo = [["positive", "Positive"], ["negative", "Negative"]];
   openSheet(`
     <h3>${prettyDate(date, { weekday: "short", month: "long", day: "numeric" })}</h3>
     <div class="stack">
-      <label class="field">Temperature ${ouraTemp !== undefined ? `(Oura gave ${ouraTemp.toFixed(2)})` : "(same unit every day)"}</label>
+      <label class="field">Temperature ${typeof ouraTemp === "number" ? `(Oura gave ${formatDeviation(ouraTemp)}, ${formatTemp(ouraTemp)})` : "(same unit every day)"}</label>
       <div class="temp-row"><div class="grow-field"><input type="text" inputmode="decimal" id="log-temp" value="${typeof entry.temp === "number" ? Number(entry.temp.toFixed(2)) : ""}" placeholder="e.g. 0.25"></div><button class="chip" id="temp-sign" type="button" aria-label="Plus or minus">+ / −</button></div>
       <label class="field">Today</label>
-      <div class="chips">${toggle("Period", "period", entry.period)}${toggle("Ignore this night's temperature", "badNight", entry.badNight)}</div>
+      <div class="chips">${toggle("Period", "period", entry.period)}${toggle("Ignore this night's temperature", "badNight", entry.badNight)}${autoReasons ? toggle("Use this night anyway", "keepNight", entry.keepNight) : ""}</div>
+      ${autoReasons ? `<p class="sheet-note">${judged.autoKind === "short" ? "This night was too short for a reliable temperature" : "This night looked like illness"}: ${escapeHtml(autoReasons.join(", "))}. ${entry.keepNight ? "You chose to use it anyway." : "Natural leaves it out automatically."}</p>` : ""}
       <label class="field">Ovulation test</label><div class="chips">${choice("lh", "lhTest", yesNo)}</div>
       <label class="field">Sex</label><div class="chips">${choice("sex", "sex", [["protected", "Protected"], ["unprotected", "Unprotected"]])}</div>
       <label class="field">Pregnancy test</label><div class="chips">${choice("preg", "pregnancyTest", yesNo)}</div>
@@ -571,6 +691,7 @@ function openLogSheet(date) {
         temp,
         period: isOn('[data-toggle="period"]') || undefined,
         badNight: isOn('[data-toggle="badNight"]') || undefined,
+        keepNight: isOn('[data-toggle="keepNight"]') || undefined,
         lhTest: groupValue("lh"), sex: groupValue("sex"), pregnancyTest: groupValue("preg"),
         symptoms: [...sheet.querySelectorAll("[data-symptom].on")].map((element) => element.dataset.symptom),
         notes: sheet.querySelector("#log-notes").value.trim() || undefined,
@@ -582,6 +703,82 @@ function openLogSheet(date) {
       toast("Saved");
     });
   }, "Save");
+}
+
+// ---- "Why red/green today?": the rule that decided, every check it needs, and the rule as code ----
+
+function ruleExplanation(rule) {
+  const s = SETTINGS;
+  const rules = {
+    "no-cycle": { title: "Waiting for a first period", code: "status = RED  // until a period start is logged" },
+    "early-shift": {
+      title: "Checking an early temperature rise",
+      code: `shiftIsEarly = shiftDay < usualOvulation - yourSpread
+trusted = !shiftIsEarly
+       || (raisedDays >= ${s.sustainedHighDaysForEarlyShift} && averageRise >= ${s.thirdDayRise}°)
+status = trusted ? checkGreenAfterOvulation() : RED`,
+    },
+    "after-ovulation": {
+      title: "Rule: after ovulation is confirmed",
+      code: `green = shiftConfirmed  // 3 readings over the 6 before, 3rd ≥ +${s.thirdDayRise}°
+     && finishedCycles >= ${s.cyclesNeededAfterShift}
+     && today >= confirmedOn + (lhBacksShift ? 1 : ${1 + s.extraDaysWithoutLh})
+     && today >= lastPositiveLH + ${s.daysFromLhToSafe}
+     && latestTemp > coverline + ${s.minimumRise}°`,
+    },
+    "before-ovulation": {
+      title: "Rule: before ovulation is confirmed",
+      code: `lastSafeDay = min(
+  ${s.absoluteSafeCycleDay},
+  earliestOvulationDay - 7,  // minus-8 rule
+  earliestOvulationDay - ${s.fertileDaysBeforeOvulation} - spread - ${s.safetyMarginDays}
+)
+green = finishedCycles >= ${s.cyclesNeededForGreen}
+     && cyclesWithOvulation >= ${s.cyclesNeededForGreen}
+     && lastCycleOvulated
+     && tempInLast(${s.maxDaysWithoutTemp} days)
+     && !positiveLHInLast(${s.lhFertileDays} days)
+     && cycleDay <= lastSafeDay`,
+    },
+  };
+  return rules[rule] || { title: "Status", code: "status = RED  // anything uncertain is red" };
+}
+
+function openWhySheet() {
+  const days = mergedDays();
+  const today = todayIso();
+  const status = dailyStatus(days, today);
+  const explanation = ruleExplanation(status.rule);
+  const { current } = buildCycles(days, today);
+  const leftOut = current ? Object.keys(days).filter((date) => date >= current.start && date <= today && days[date].badNight).sort().reverse() : [];
+  const isGreen = status.color === "green";
+  openSheet(`<h3>Why ${status.color} today</h3>
+    <div class="why-top ${status.color}">${statusPill(describeStatus(status, settings.mode).headline, status.color)}<p><b>${escapeHtml(explanation.title)}</b>${isGreen ? "Every check below passed." : "Red until every check below passes. Anything uncertain stays red."}</p></div>
+    <ul class="checklist">${status.checks.map((item) => `<li class="${item.ok ? "ok" : "no"}"><span>${item.ok ? "✓" : "✕"}</span>${escapeHtml(item.text)}</li>`).join("")}</ul>
+    <label class="field">The rule, exactly as the app runs it</label>
+    <pre class="rule-code">${escapeHtml(explanation.code)}</pre>
+    ${leftOut.length ? `<label class="field">Nights left out this cycle</label><ul class="checklist muted-list">${leftOut.map((date) => `<li class="skip"><span>–</span>${shortDate(date)}: ${escapeHtml(days[date].autoIgnored ? `looked sick (${days[date].autoIgnored.join(", ")})` : "you marked it ignored")}</li>`).join("")}</ul>` : ""}
+    <p class="muted footnote">Every number comes from published research (Sensiplan, Wilcox 1995, Bull 2019). Natural is not clinically validated.</p>`);
+}
+
+// ---- Cycle stats (header shortcut) ----
+
+function openStatsSheet() {
+  const days = mergedDays();
+  const today = todayIso();
+  const insights = cycleInsights(days, today);
+  const status = dailyStatus(days, today);
+  const number = (value, digits = 1) => (value === null || value === undefined ? "–" : value.toFixed(digits));
+  const stat = (value, label, color) => `<div class="stat" style="--c:${color}"><b>${value}</b><span>${label}</span></div>`;
+  const patterns = phasePatterns(days, today);
+  openSheet(`<h3>Cycle stats</h3>
+    ${status.cycleDay ? `<p class="muted">Cycle day ${status.cycleDay}${status.prediction ? `, next period around ${shortDate(status.prediction.nextPeriodStart)}` : ""}.</p>` : ""}
+    ${insights ? `<div class="stats">${stat(number(insights.averageLength), "Avg cycle (days)", "var(--accent)")}${stat(`${insights.shortest}–${insights.longest}`, "Range (days)", "var(--good)")}
+      ${stat(number(insights.averagePeriodLength), "Avg period (days)", "var(--period)")}${stat(number(insights.averageLutealDays), "Luteal phase (days)", "var(--warn)")}
+      ${stat(insights.averageOvulationDay === null ? "–" : `Day ${Math.round(insights.averageOvulationDay)}`, "Usual ovulation", "var(--accent)")}${stat(insights.regularity, "Regularity", "var(--good)")}</div>`
+      : '<p class="muted">Stats appear after your first finished cycle.</p>'}
+    ${patterns?.notes.length ? `<div class="card">${patterns.notes.map((note) => `<p>${escapeHtml(note)}</p>`).join("")}</div>` : ""}
+    <button class="btn soft" id="stats-more">All insights</button>`, (sheet) => sheet.querySelector("#stats-more").addEventListener("click", () => goTo("insights")));
 }
 
 function openModeSheet() {
@@ -616,6 +813,36 @@ function openOuraSheet() {
       <label class="field">App secret</label><input type="password" id="set-secret" value="${escapeHtml(settings.appSecret)}">
       <button class="btn" id="set-sync" style="margin-top:18px">Save and sync now</button>
     </div>`, (sheet) => sheet.querySelector("#set-sync").addEventListener("click", syncOura));
+}
+
+function openTemperatureSheet() {
+  const options = temperatureOptions();
+  const calibrated = calibrateBaseline(ouraDays, manualDays);
+  const baselineInUnit = (celsius) => (options.unit === "F" ? celsius * 9 / 5 + 32 : celsius).toFixed(options.unit === "F" ? 1 : 2);
+  openSheet(`<h3>Temperature</h3><p class="muted">Oura measures how far each night is from your own normal. Natural adds that to your baseline to show a clean body temperature on the ring.</p>
+    <div class="stack"><label class="field">Unit</label><div class="chips"><button class="chip ${options.unit === "F" ? "on" : ""}" data-unit="F">°F</button><button class="chip ${options.unit === "C" ? "on" : ""}" data-unit="C">°C</button></div>
+    <label class="field">Your baseline (°${options.unit})</label><input type="text" inputmode="decimal" id="temp-baseline" value="${settings.tempBaselineC !== null && settings.tempBaselineC !== undefined ? baselineInUnit(settings.tempBaselineC) : ""}" placeholder="${baselineInUnit(calibrated ?? DEFAULT_BASELINE_C)}">
+    <p class="muted">${calibrated !== null ? `Calibrated from your thermometer readings: ${baselineInUnit(calibrated)}°${options.unit}.` : `Leave empty to use ${baselineInUnit(DEFAULT_BASELINE_C)}°${options.unit} (shown with ≈), or log a few waking thermometer readings on Oura nights to calibrate it.`}</p>
+    <button class="btn" id="temp-save" style="margin-top:12px">Save</button></div>`, (sheet) => {
+    sheet.querySelectorAll("[data-unit]").forEach((chip) => chip.addEventListener("click", () => {
+      lightTouch();
+      sheet.querySelectorAll("[data-unit]").forEach((other) => other.classList.toggle("on", other === chip));
+    }));
+    sheet.querySelector("#temp-save").addEventListener("click", () => {
+      const unit = sheet.querySelector("[data-unit].on").dataset.unit;
+      const text = sheet.querySelector("#temp-baseline").value.replace(",", ".").trim();
+      const value = Number(text);
+      // The baseline is typed in the unit shown when the sheet opened.
+      const celsius = text === "" || Number.isNaN(value) ? null : options.unit === "F" || value > 50 ? (value - 32) * 5 / 9 : value;
+      if (celsius !== null && (celsius < 34 || celsius > 39)) return toast("That baseline looks off. Try something like 97.7");
+      settings.tempUnit = unit;
+      settings.tempBaselineC = celsius === null ? null : Number(celsius.toFixed(2));
+      save("settings", settings);
+      closeSheet();
+      render();
+      toast("Saved");
+    });
+  });
 }
 
 function openPartnerSheet() {
@@ -743,6 +970,13 @@ function bindHandlers() {
   on("open-oura", "click", openOuraSheet);
   on("open-partner", "click", openPartnerSheet);
   on("open-report", "click", openReportSheet);
+  on("open-stats", "click", () => { lightTouch(); openStatsSheet(); });
+  on("open-why", "click", () => { lightTouch(); openWhySheet(); });
+  on("open-why-row", "click", () => { lightTouch(); openWhySheet(); });
+  on("open-temp", "click", openTemperatureSheet);
+  on("open-backup", "click", openBackupSheet);
+  on("open-restore", "click", openRestoreSheet);
+  document.querySelectorAll("[data-prompt]").forEach((element) => element.addEventListener("click", () => handlePrompt(element)));
   on("update-app", "click", forceUpdate);
   on("data-export", "click", exportData);
   on("data-import", "change", importData);
@@ -783,11 +1017,26 @@ function quickToggle(field) {
   render();
 }
 
-async function fetchOura() {
-  const response = await fetch(`${settings.workerUrl}/temps`, { headers: { Authorization: `Bearer ${settings.appSecret}` } });
+async function fetchOuraRange(start, end) {
+  const response = await fetch(`${settings.workerUrl}/temps?start=${start}&end=${end}`, { headers: { Authorization: `Bearer ${settings.appSecret}` } });
   const body = await response.json();
   if (!response.ok) throw new Error(body.error || response.status);
   return body;
+}
+
+// The first sync pulls six months in two-month pieces; later syncs only the last week or so.
+// Returns the updated nights; ouraDays is replaced only when every piece arrived.
+async function fetchOura() {
+  const today = todayIso();
+  const detailed = Object.keys(ouraDays).filter((date) => ouraDays[date].lowHr !== undefined || ouraDays[date].sleepSec !== undefined).sort();
+  let start = detailed.length ? addDays(detailed[detailed.length - 1], -7) : addDays(today, -179);
+  const nights = { ...ouraDays };
+  while (start <= today) {
+    const end = addDays(start, 59) < today ? addDays(start, 59) : today;
+    Object.assign(nights, await fetchOuraRange(start, end));
+    start = addDays(end, 1);
+  }
+  return nights;
 }
 
 async function syncOura() {
@@ -818,20 +1067,145 @@ async function refreshFromOura() {
   }
 }
 
+// ---- Backup and restore ----
+
+const backupConfigured = () => Boolean(settings.workerUrl && settings.appSecret);
+const backupLabel = (iso) => `${shortDate(iso.slice(0, 10))}, ${new Date(iso).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`;
+
+function backupData() {
+  const { mode, theme, pregnancyStart, tempUnit, tempBaselineC } = settings;
+  return { version: 2, createdAt: new Date().toISOString(), days: manualDays, settings: { mode, theme, pregnancyStart, tempUnit, tempBaselineC } };
+}
+
+// Settings are written straight to storage here, so recording the backup time never schedules another backup.
+function rememberBackupTime(savedAt) {
+  settings.lastBackupAt = savedAt;
+  localStorage.setItem("natural.settings", JSON.stringify(settings));
+}
+
+let backupTimer;
+function scheduleBackup() {
+  if (!settings.autoBackup || !backupConfigured()) return;
+  clearTimeout(backupTimer);
+  backupTimer = setTimeout(() => runBackup(), 4000);
+}
+
+// Never uploads an empty log, so a fresh or wiped phone cannot overwrite a good backup.
+async function runBackup({ quiet = true } = {}) {
+  if (!backupConfigured() || !Object.keys(manualDays).length) { if (!quiet) toast("Nothing to back up yet"); return false; }
+  try {
+    const { savedAt } = await uploadBackup(settings.workerUrl, settings.appSecret, backupData());
+    rememberBackupTime(savedAt);
+    if (!quiet) toast("Backed up");
+    return true;
+  } catch (error) {
+    if (!quiet) toast(`Backup failed: ${error.message}`);
+    return false;
+  }
+}
+
+function restoreFrom(data, label) {
+  const previous = { days: manualDays, settings: { ...settings } };
+  manualDays = data.days || {};
+  settings = { ...settings, ...data.settings };
+  save("days", manualDays);
+  save("settings", settings);
+  applyTheme();
+  closeSheet();
+  render();
+  toast(`Restored ${label}`, () => {
+    manualDays = previous.days; settings = previous.settings;
+    save("days", manualDays); save("settings", settings); applyTheme(); render();
+  });
+}
+
+function openBackupSheet() {
+  if (!backupConfigured()) {
+    openSheet(`<h3>Automatic backup</h3><p class="muted">Backups go to your own Oura worker, encrypted on this phone with your app secret first. Connect the worker in Oura ring settings to turn them on.</p>
+      <div class="stack"><button class="btn" id="backup-oura">Set up Oura worker</button><button class="btn soft" id="backup-file">Download a backup file instead</button></div>`, (sheet) => {
+      sheet.querySelector("#backup-oura").addEventListener("click", openOuraSheet);
+      sheet.querySelector("#backup-file").addEventListener("click", exportData);
+    });
+    return;
+  }
+  openSheet(`<h3>Automatic backup</h3><p class="muted">Every change is encrypted on this phone and saved to your Oura worker a few seconds later, with a dated copy kept for 45 days. Only your app secret can unlock it.</p>
+    <div class="stack"><div class="row"><div class="grow">Back up automatically</div><button class="chip ${settings.autoBackup ? "on" : ""}" id="backup-toggle">${settings.autoBackup ? "On" : "Off"}</button></div>
+    <p class="muted" id="backup-status">${settings.lastBackupAt ? `Last saved ${backupLabel(settings.lastBackupAt)}.` : "Not saved yet."}</p>
+    <button class="btn" id="backup-now">Back up now</button></div>`, (sheet) => {
+    sheet.querySelector("#backup-toggle").addEventListener("click", (event) => {
+      lightTouch();
+      settings.autoBackup = !settings.autoBackup;
+      save("settings", settings);
+      event.target.classList.toggle("on", settings.autoBackup);
+      event.target.textContent = settings.autoBackup ? "On" : "Off";
+    });
+    sheet.querySelector("#backup-now").addEventListener("click", async () => {
+      sheet.querySelector("#backup-status").textContent = "Saving...";
+      await runBackup({ quiet: false });
+      sheet.querySelector("#backup-status").textContent = settings.lastBackupAt ? `Last saved ${backupLabel(settings.lastBackupAt)}.` : "Not saved yet.";
+    });
+  });
+}
+
+async function openRestoreSheet() {
+  openSheet(`<h3>Restore backup</h3><p class="muted">Restoring replaces the log on this phone. You can undo it right after.</p>
+    <div class="stack" id="restore-list">${backupConfigured() ? '<p class="muted">Looking for backups...</p>' : '<p class="muted">Connect your Oura worker to restore automatic backups.</p>'}</div>
+    <label class="row" style="margin-top:14px"><div class="icon">${icon("disk")}</div><div class="grow">Restore from a file</div><input type="file" id="restore-file" accept="application/json" hidden></label>`, (sheet) => {
+    sheet.querySelector("#restore-file").addEventListener("change", importData);
+  });
+  if (!backupConfigured()) return;
+  const list = document.getElementById("restore-list");
+  try {
+    const dates = await listBackups(settings.workerUrl, settings.appSecret);
+    const choices = [["latest", "Latest backup"], ...dates.map((date) => [date, prettyDate(date, { weekday: "short", month: "short", day: "numeric" })])];
+    if (!list?.isConnected) return;
+    list.innerHTML = dates.length ? choices.map(([date, label]) => `<button class="row" data-restore="${date}"><div class="icon">${icon("cloud")}</div><div class="grow">${label}</div><span class="chevron">›</span></button>`).join("") : '<p class="muted">No backups yet.</p>';
+    list.querySelectorAll("[data-restore]").forEach((button) => button.addEventListener("click", async () => {
+      lightTouch();
+      button.querySelector(".grow").textContent = "Unlocking...";
+      try {
+        const { data, savedAt } = await downloadBackup(settings.workerUrl, settings.appSecret, button.dataset.restore);
+        restoreFrom(data, `from ${backupLabel(savedAt)}`);
+      } catch (error) { toast(`Restore failed: ${error.message}`); button.querySelector(".grow").textContent = "Try again"; }
+    }));
+  } catch (error) {
+    if (list?.isConnected) list.innerHTML = `<p class="muted">Could not reach your worker: ${escapeHtml(error.message)}</p>`;
+  }
+}
+
+// On open: back up if the last one is old; on an empty phone, offer the latest backup instead.
+async function backupOnOpen() {
+  if (!backupConfigured()) return;
+  if (!Object.keys(manualDays).length) {
+    try {
+      const { data, savedAt } = await downloadBackup(settings.workerUrl, settings.appSecret);
+      const count = Object.keys(data.days || {}).length;
+      if (!count || Object.keys(manualDays).length || document.getElementById("sheet-holder")) return;
+      openSheet(`<h3>Restore your data?</h3><p class="muted">This phone has no log yet, and your backup from ${backupLabel(savedAt)} has ${count} logged days.</p>
+        <div class="stack"><button class="btn" id="restore-yes">Restore</button><button class="btn soft" id="restore-no">Start fresh</button></div>`, (sheet) => {
+        sheet.querySelector("#restore-yes").addEventListener("click", () => restoreFrom(data, `from ${backupLabel(savedAt)}`));
+        sheet.querySelector("#restore-no").addEventListener("click", closeSheet);
+      });
+    } catch { /* no backup yet, or offline */ }
+    return;
+  }
+  const hoursSince = settings.lastBackupAt ? (Date.now() - Date.parse(settings.lastBackupAt)) / 3600000 : Infinity;
+  if (settings.autoBackup && hoursSince > 20) runBackup();
+}
+
 function exportData() {
-  const backup = new Blob([JSON.stringify({ days: manualDays, settings: { mode: settings.mode, theme: settings.theme, pregnancyStart: settings.pregnancyStart } })], { type: "application/json" });
+  const backup = new Blob([JSON.stringify(backupData())], { type: "application/json" });
   Object.assign(document.createElement("a"), { href: URL.createObjectURL(backup), download: `natural-backup-${todayIso()}.json` }).click();
 }
 
 async function importData(event) {
-  const backup = JSON.parse(await event.target.files[0].text());
-  manualDays = backup.days || {};
-  settings = { ...settings, ...backup.settings };
-  save("days", manualDays);
-  save("settings", settings);
-  applyTheme();
-  render();
-  toast("Backup imported");
+  try {
+    const backup = JSON.parse(await event.target.files[0].text());
+    if (!backup || typeof backup.days !== "object") throw new Error("not a Natural backup");
+    restoreFrom(backup, "from file");
+  } catch (error) {
+    toast(`Import failed: ${error.message}`);
+  }
 }
 
 function goTo(tab) {
@@ -850,7 +1224,7 @@ document.getElementById("drawer").addEventListener("click", (event) => {
   lightTouch();
   if (item.dataset.go) return goTo(item.dataset.go);
   closeDrawer();
-  ({ report: openReportSheet, oura: openOuraSheet, partner: openPartnerSheet, mode: openModeSheet })[item.dataset.do]();
+  ({ stats: openStatsSheet, report: openReportSheet, oura: openOuraSheet, partner: openPartnerSheet, mode: openModeSheet })[item.dataset.do]();
 });
 document.getElementById("scrim").addEventListener("click", closeDrawer);
 window.addEventListener("hashchange", render);
@@ -892,6 +1266,7 @@ applyTheme();
 initTouch({ onRefresh: refreshFromOura, openDrawer, closeDrawer, openLog: openLogSheet });
 render();
 // Quietly refresh Oura data on open when it has been set up.
+backupOnOpen();
 if (settings.workerUrl && settings.appSecret) {
   fetchOura().then((body) => {
     ouraDays = body;
