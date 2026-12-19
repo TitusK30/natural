@@ -440,7 +440,7 @@ function renderCalendar() {
 // ---- Segmented controls (Insights and Settings each have a few views) ----
 
 const INSIGHT_VIEWS = [["overview", "Overview"], ["body", "Body"], ["accuracy", "Accuracy"]];
-const SETTINGS_VIEWS = [["general", "General"], ["report", "Doctor report"], ["ring", "Ring & partner"]];
+const SETTINGS_VIEWS = [["general", "General"], ["ring", "Ring & partner"], ["report", "Doctor report"]];
 let insightsView = "overview";
 let settingsView = "general";
 let segmentMove = null; // { name, from, slide }: lets the highlight glide from the old choice to the new one
@@ -842,13 +842,14 @@ function goToSettings(view) {
 
 const DRAWER_ITEMS = [
   { tab: "today", label: "Today", color: "var(--accent)" }, { tab: "calendar", label: "Calendar", color: "var(--period)" },
-  { tab: "insights", label: "Insights", color: "var(--good)" }, { tab: "settings", label: "Settings", color: "var(--muted)" },
-  { action: "report", label: "Doctor report", icon: "report", color: "var(--warn)" }, { action: "ring", label: "Ring & partner", icon: "ring", color: "var(--accent)" },
-  { action: "mode", label: "Purpose", icon: "heart", color: "var(--bad)" },
+  { tab: "insights", label: "Insights", color: "var(--good)" },
+  { action: "mode", label: "Purpose", icon: "heart", color: "var(--bad)" }, { action: "ring", label: "Ring & partner", icon: "ring", color: "var(--accent)" },
+  { divider: true },
+  { tab: "settings", label: "Settings", color: "var(--muted)" },
 ];
 
 function buildDrawer() {
-  document.getElementById("drawer").innerHTML = `<div class="drawer-title">Natural</div>${DRAWER_ITEMS.map((item, index) =>
+  document.getElementById("drawer").innerHTML = `<div class="drawer-title">Natural</div>${DRAWER_ITEMS.map((item, index) => item.divider ? `<hr class="drawer-divider">` :
     `<button class="${item.tab === currentTab ? "active-tab" : ""}" style="--menu-color:${item.color};animation-delay:${0.02 + index * 0.03}s" ${item.tab ? `data-go="${item.tab}"` : `data-do="${item.action}"`}><span class="menu-icon">${icon(item.icon || item.tab)}</span>${item.label}</button>`).join("")}`;
 }
 
@@ -1531,7 +1532,6 @@ document.getElementById("drawer").addEventListener("click", (event) => {
   lightTouch();
   if (item.dataset.go) return goTo(item.dataset.go);
   closeDrawer();
-  if (item.dataset.do === "report") return goToSettings("report");
   if (item.dataset.do === "ring") return goToSettings("ring");
   if (item.dataset.do === "mode") openModeSheet();
 });
